@@ -31,11 +31,13 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
           command -v xcodegen || brew install xcodegen
-          brew list --versions python@3.12 || brew install python@3.12
+          command -v python3.12 || brew install python@3.12
+          python3.12 --version
+          python3.12 -c 'import sys; print(sys.base_prefix + "/bin")' >> "$GITHUB_PATH"
       - name: Build and verify unsigned public template
         run: |
           set -eu
-          "$(brew --prefix python@3.12)/bin/python3.12" build_on_mac.py public-host
+          python3.12 build_on_mac.py public-host
           ditto -c -k --keepParent public-host public-host.zip
       - uses: actions/upload-artifact@v7
         with:
