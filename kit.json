@@ -7,6 +7,6 @@
     "section-sizes.json": "4f1cd35785f13e4881dfd9d10033ec3b80d7156aafffeedc32ab862c8047d21a",
     "metal3.patch": "eb4537c79be4aceee313af8752fa783c44b1999d61fc2f36cc3dd7b4a1a5c749",
     "LICENSE": "a65554a74de59bf4d2210f3d4381c67d6fc6fa78f237f83c85543773319efa7b",
-    ".github/workflows/build-host.yml": "9bca93e8e0766127cd4662606f397a6b0e875c391d2b5d4d959bdda49adb28ed"
+    ".github/workflows/build-host.yml": "65f9f337c5d4c7bf46b76ca6e0daf30826eef4bdfbd77cce7f0dfac01220d09e"
   }
 }

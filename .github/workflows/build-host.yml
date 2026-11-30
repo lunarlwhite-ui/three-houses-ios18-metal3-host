@@ -1,19 +1,28 @@
 name: Build the iOS 18 Metal 3 host
 on:
   workflow_dispatch:
+    inputs:
+      image:
+        description: Standard macOS build image
+        type: choice
+        options:
+          - macos-26
+          - macos-15-intel
+        default: macos-26
 permissions:
   contents: read
 jobs:
   host:
-    runs-on: macos-26
+    runs-on: ${{ inputs.image }}
     timeout-minutes: 40
+    env:
+      DEVELOPER_DIR: ${{ inputs.image == 'macos-15-intel' && '/Applications/Xcode_26.0.1.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer' }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Prepare Apple build tools
         env:
-          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           set -eu
@@ -24,8 +33,6 @@ jobs:
           command -v xcodegen || brew install xcodegen
           brew list --versions python@3.12 || brew install python@3.12
       - name: Build and verify unsigned public template
-        env:
-          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
         run: |
           set -eu
           "$(brew --prefix python@3.12)/bin/python3.12" build_on_mac.py public-host
