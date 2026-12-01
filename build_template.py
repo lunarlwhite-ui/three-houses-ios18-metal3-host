@@ -227,6 +227,14 @@ def main():
         if args.check:
             print(json.dumps(note, indent=2))
             return
+        groups_test = repo / "dm/gfx/nvn/tests/t_m3_read_pipeline_groups.m"
+        if groups_test.is_file():
+            probe = root / "test-read-pipeline-groups"
+            run(["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-framework", "Foundation",
+                 "-framework", "Metal", "-framework", "QuartzCore", "-I", repo,
+                 groups_test, "-o", probe], cwd=repo, env=env)
+            run([probe], cwd=repo, env=env)
+            note["read_pipeline_groups_test"] = "passed"
         app = link(repo, project, env, flags)
         verify_app(app, note)
         output = args.output.resolve()
