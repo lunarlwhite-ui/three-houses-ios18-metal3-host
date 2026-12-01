@@ -3,9 +3,9 @@
   "base_commit": "b2d46b86d03f4b03afe11ea61c67cdf00d7a5345",
   "files": {
     "build_on_mac.py": "3656ee2c5a376cfa1dfb9df5603a8da7f59209f1cfc6a27d17617671faba68d7",
-    "build_template.py": "f13fd6f1aa1947c8719ec4fb56e54cadca730e301a16c082b993b962e3a24ecb",
+    "build_template.py": "4883ca7d43eee861f1afe1c26277bd32cdff9b42ac6941776e656d66ff8b8c10",
     "section-sizes.json": "4f1cd35785f13e4881dfd9d10033ec3b80d7156aafffeedc32ab862c8047d21a",
-    "metal3.patch": "26d0fcb7fb650c7bfca8c2b21ceae332d0f02d0a93ca58db377d2456c8ab6017",
+    "metal3.patch": "460e49939ddecc2271de76d7d6a02fc1e7efc6d54b1f45e39b2cb5e17a455d25",
     "LICENSE": "a65554a74de59bf4d2210f3d4381c67d6fc6fa78f237f83c85543773319efa7b",
     ".github/workflows/build-host.yml": "b4a8f3eace8dd8b0da98310041a3bef57591d8bddd485695d99d1321ad33b400"
   }

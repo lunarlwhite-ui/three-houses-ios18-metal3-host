@@ -13,10 +13,10 @@ index fe0d9a582d9f3c6912ff651fcfa31e771176a642..8165b68ebb5e4bc744113b8a64c1030c
  Community projects build on nxnative with Mac apps that turn your games into apps for your iPhone, iPad or Mac, with no command line, and keep them in a library. They are separate projects: questions and bugs about them go to their own pages.
 diff --git a/dm/gfx/nvn/nvn_metal3_compat.inc b/dm/gfx/nvn/nvn_metal3_compat.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442faf1ffe9c
+index 0000000000000000000000000000000000000000..f40718e3cf992d16c046454a59be7d0524570e9a
 --- /dev/null
 +++ b/dm/gfx/nvn/nvn_metal3_compat.inc
-@@ -0,0 +1,703 @@
+@@ -0,0 +1,905 @@
 +// Experimental adapter derived from Llllll07/nxnative-ios18-check,
 +// bayonetta-metal3-performance, 44e7da0 (MIT; upstream LICENSE applies).
 +// Metal 3 implementation of the replay's queue / table / encoder abstraction.
@@ -41,9 +41,98 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +// Attached only to a main command buffer in a requested diagnostic frame.
 +@protocol NX3ComputeProfile <NSObject>
 +- (MTLComputePassDescriptor *)computeDescriptor:(MTLComputePassDescriptor *)original encoderNumber:(NSUInteger *)number;
++- (MTLBlitPassDescriptor *)blitDescriptor;
 +- (void)dispatchOnEncoder:(NSUInteger)number issued:(BOOL)issued gridKind:(const char *)kind groups:(MTLSize)g threads:(MTLSize)t;
 +@end
-+@interface NX3ResourceSnapshot : NSObject { @public id<NX3ComputeProfile> computeProfile; }
++// The producing thread captures a 300-frame epoch before deferred Metal encoding.
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdatomic.h>
++#define NX3_CLASSIC_RESIDENCY_FENCE 1
++static int nx3_residency_fence_mode(void) {
++    static int mode; static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *v = getenv("DM_METAL3_RESIDENCY_FENCE");
++        if (!v || !strcmp(v,"1")) mode = 1;
++        else if (!strcmp(v,"0")) mode = 0;
++        else if (!strcmp(v,"ab")) mode = 2;
++        else { fprintf(stderr,"invalid DM_METAL3_RESIDENCY_FENCE: %s\n",v); abort(); }
++    });
++    return mode;
++}
++@interface NX3FenceEpoch : NSObject {
++@public uint64_t first;
++    BOOL on;
++    _Atomic unsigned outstanding;
++    _Atomic bool closed, reported;
++    _Atomic uint64_t encoders[2], declarations[2], objects[2], errors;
++}
++@end
++@implementation NX3FenceEpoch @end
++static pthread_mutex_t nx3_epoch_lock = PTHREAD_MUTEX_INITIALIZER;
++static NX3FenceEpoch *nx3_epoch;
++static NX3FenceEpoch *nx3_epoch_new(uint64_t first) {
++    NX3FenceEpoch *p = [NX3FenceEpoch new]; p->first = first;
++    int mode = nx3_residency_fence_mode();
++    p->on = mode == 1 || (mode == 2 && ((first/300)&1));
++    return p;
++}
++static void nx3_fence_report(NX3FenceEpoch *p) {
++    if (!p || !atomic_load(&p->closed) || atomic_load(&p->outstanding) || atomic_exchange(&p->reported,true)) return;
++    fprintf(stderr,"[dm] [m3fence] closed first_frame=%llu end_frame=%llu phase=%llu residency-fence=%d on_encoders=%llu off_encoders=%llu on_fallback_declarations=%llu on_declared_objects=%llu off_fallback_declarations=%llu off_declared_objects=%llu errors=%llu\n",
++        (unsigned long long)p->first,(unsigned long long)(p->first+300),(unsigned long long)(p->first/300),p->on,
++        (unsigned long long)atomic_load(&p->encoders[1]),(unsigned long long)atomic_load(&p->encoders[0]),
++        (unsigned long long)atomic_load(&p->declarations[1]),(unsigned long long)atomic_load(&p->objects[1]),
++        (unsigned long long)atomic_load(&p->declarations[0]),(unsigned long long)atomic_load(&p->objects[0]),(unsigned long long)atomic_load(&p->errors));
++}
++static void nx3_fence_frame(uint64_t frame) {
++    if (frame%300) return;
++    pthread_mutex_lock(&nx3_epoch_lock);
++    NX3FenceEpoch *old = nx3_epoch;
++    if (old && old->first == frame) { pthread_mutex_unlock(&nx3_epoch_lock); return; }
++    nx3_epoch = nx3_epoch_new(frame);
++    if (old) atomic_store(&old->closed,true);
++    pthread_mutex_unlock(&nx3_epoch_lock);
++    nx3_fence_report(old);
++}
++static BOOL nx3_residency_fence_on(void) {
++    pthread_mutex_lock(&nx3_epoch_lock);
++    if (!nx3_epoch) nx3_epoch = nx3_epoch_new(0);
++    BOOL on = nx3_epoch->on;
++    pthread_mutex_unlock(&nx3_epoch_lock);
++    return on;
++}
++// An uncommitted/dropped CB also releases its epoch. A closed report waits for
++// all captured command buffers, including deferred ones not yet submitted to Metal.
++@interface NX3FenceTicket : NSObject { @public NX3FenceEpoch *epoch; dispatch_group_t gpuGroup; BOOL finished; }
++- (void)finish:(BOOL)failed;
++@end
++@implementation NX3FenceTicket
++- (void)finish:(BOOL)failed {
++    if (finished) return;
++    finished = YES;
++    if (gpuGroup) dispatch_group_leave(gpuGroup);
++    if (failed) atomic_fetch_add(&epoch->errors,1);
++    if (atomic_fetch_sub(&epoch->outstanding,1) == 1) nx3_fence_report(epoch);
++}
++- (void)dealloc { if (epoch && !finished) [self finish:NO]; }
++@end
++static NX3FenceTicket *nx3_fence_capture(void) {
++    NX3FenceTicket *t = [NX3FenceTicket new];
++    pthread_mutex_lock(&nx3_epoch_lock);
++    if (!nx3_epoch) nx3_epoch = nx3_epoch_new(0);
++    t->epoch = nx3_epoch; atomic_fetch_add(&t->epoch->outstanding,1);
++    pthread_mutex_unlock(&nx3_epoch_lock);
++    return t;
++}
++@interface NX3FenceQueue : NSObject {
++@public id<MTLCommandQueue> queue; id<MTLFence> fence; id<MTLResidencySet> resident;
++    dispatch_group_t gpuGroup; BOOL hasArm, previousArm;
++}
++@end
++@implementation NX3FenceQueue @end
++
++@interface NX3ResourceSnapshot : NSObject { @public id<NX3ComputeProfile> computeProfile; NX3FenceEpoch *fenceEpoch; id<MTLFence> frameFence; }
 +@property(strong) NSArray *objects;
 +@property(strong) NSArray *sampled;
 +@property(strong) NSArray *other;
@@ -94,6 +183,7 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +        (mode == NX3_USAGE_AB && atomic_load_explicit(&nx3_usage_phase, memory_order_relaxed) > 0);
 +}
 +static void nx3_set_usage_phase(uint64_t frame, long phase) {
++    nx3_fence_frame(frame);
 +    if (nx3_usage_mode() != NX3_USAGE_AB && nx3_pipeline_mode() != NX3_USAGE_AB) return;
 +    int split = (int)(phase & 1);
 +    if (atomic_load_explicit(&nx3_usage_phase, memory_order_relaxed) == split) return;
@@ -117,6 +207,20 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +        case MTLPixelFormatBC7_RGBAUnorm: case MTLPixelFormatBC7_RGBAUnorm_sRGB: return YES;
 +        default: return NO;
 +    }
++}
++// Direct registers, texture views, buffer-backed textures and placed resources
++// can name the same allocation. Samplers have IDs but are not allocations.
++static id<MTLAllocation> nx3_residency_owner(id object) {
++    if ([object conformsToProtocol:@protocol(MTLHeap)]) return object;
++    BOOL texture = [object conformsToProtocol:@protocol(MTLTexture)];
++    if (texture) {
++        id<MTLTexture> t = object;
++        while (t.parentTexture) t = t.parentTexture;
++        object = t.buffer ?: (id)t;
++    }
++    if (!texture && ![object conformsToProtocol:@protocol(MTLResource)] &&
++        ![object conformsToProtocol:@protocol(MTLBuffer)]) return nil;
++    return ((id<MTLResource>)object).heap ?: object;
 +}
 +static void nx3_register(id object) {
 +    if (!object) return;
@@ -232,11 +336,11 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +    return selected;
 +}
 +static void nx3_stats_line(char *out, size_t size) {
-+    snprintf(out, size, "split-sampled %d, fallback declarations %llu, declared objects %llu, read/sample %llu; buffer lookups %llu, native binding writes %llu, unchanged bindings reused %llu",
++    snprintf(out, size, "split-sampled %d, fallback declarations %llu, declared objects %llu, read/sample %llu; buffer lookups %llu, native binding writes %llu, unchanged bindings reused %llu; residency-fence=%d",
 +        (int)nx3_split_usage(), (unsigned long long)atomic_exchange(&nx3_declarations, 0),
 +        (unsigned long long)atomic_exchange(&nx3_decl_objects, 0), (unsigned long long)atomic_exchange(&nx3_decl_sampled, 0),
 +        (unsigned long long)atomic_exchange(&nx3_lookups, 0), (unsigned long long)atomic_exchange(&nx3_binding_sets, 0),
-+        (unsigned long long)atomic_exchange(&nx3_binding_skips, 0));
++        (unsigned long long)atomic_exchange(&nx3_binding_skips, 0), (int)nx3_residency_fence_on());
 +}
 +static void nx3_pipeline_stats_line(char *out, size_t size) {
 +    snprintf(out, size, "enabled %d, eligible draws %llu, declaration batches %llu, texture read declarations %llu, upgraded RW %llu; created %llu, excluded RT %llu usage %llu storage %llu, external %llu, demoted views %llu",
@@ -338,26 +442,55 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +    BOOL declaredSplit;
 +    BOOL declaredPipelineRead;
 +    NX3ResourceSnapshot *resourceSnapshot;
++    id<MTLFence> fence; // latched for this native encoder; kinds may change inside the wrapper
 +    NSUInteger computeProfileNumber;
 +    BOOL reflectedResources;
 +    __unsafe_unretained id reflectedObjects[256]; MTLResourceUsage reflectedUsage[256]; NSUInteger reflectedCount;
 +}
 +- (id)compute;
 +- (void)openComputeWithDescriptor:(MTLComputePassDescriptor *)d;
++- (void)beginNative:(int)nativeKind;
++- (void)finishNative;
 +- (id)blit;
 +- (void)apply;
 +@end
 +@implementation NX3Encoder
 +- (void)resetBindings { memset(validAddresses, 0, sizeof validAddresses); memset(validTextures, 0, sizeof validTextures); memset(validSamplers, 0, sizeof validSamplers); declaredGeneration = 0; reflectedResources = NO; reflectedCount = 0; }
++- (void)beginNative:(int)nativeKind {
++    kind = nativeKind;
++    NX3FenceEpoch *epoch = resourceSnapshot ? resourceSnapshot->fenceEpoch : nil;
++    fence = resourceSnapshot ? resourceSnapshot->frameFence : nil;
++    if (!native) {
++        if (fence) { fprintf(stderr,"[m3fence] failed to open native encoder kind=%d CB=%s\n",kind,cb.label.UTF8String ?: "(unnamed)"); abort(); }
++        return;
++    }
++    if (epoch) atomic_fetch_add(&epoch->encoders[fence != nil],1);
++    if (fence) {
++        if (kind == 1) [(id<MTLRenderCommandEncoder>)native waitForFence:fence beforeStages:MTLRenderStageVertex];
++        else [(id<MTLComputeCommandEncoder>)native waitForFence:fence];
++    }
++}
++- (void)finishNative {
++    if (fence && native) {
++        if (kind == 1) [(id<MTLRenderCommandEncoder>)native updateFence:fence afterStages:MTLRenderStageVertex | MTLRenderStageFragment];
++        else [(id<MTLComputeCommandEncoder>)native updateFence:fence];
++    }
++    [native endEncoding]; native = nil; fence = nil;
++}
 +- (void)openComputeWithDescriptor:(MTLComputePassDescriptor *)d {
 +    id<NX3ComputeProfile> profile = resourceSnapshot ? resourceSnapshot->computeProfile : nil;
 +    if (profile) d = [profile computeDescriptor:d encoderNumber:&computeProfileNumber];
 +    native = d ? [cb computeCommandEncoderWithDescriptor:d] : [cb computeCommandEncoder];
++    [self beginNative:2];
 +}
-+- (id)compute { if (kind == 3) { [native endEncoding]; native = nil; } if (!native) { [self openComputeWithDescriptor:nil]; [self resetBindings];
++- (id)compute { if (kind == 3) [self finishNative]; if (!native) { [self openComputeWithDescriptor:nil]; [self resetBindings];
 +        if (computePipeline) [native setComputePipelineState:computePipeline];
 +        for (NSUInteger i=0;i<32;i++) if (threadgroupMask & (1u<<i)) [native setThreadgroupMemoryLength:threadgroupLengths[i] atIndex:i]; } kind = 2; return native; }
-+- (id)blit { if (kind == 2) { [native endEncoding]; native = nil; } if (!native) { native = [cb blitCommandEncoder]; [self resetBindings]; } kind = 3; return native; }
++- (id)blit { if (kind == 2) [self finishNative]; if (!native) {
++        MTLBlitPassDescriptor *d = resourceSnapshot ? [resourceSnapshot->computeProfile blitDescriptor] : nil;
++        native = d ? [cb blitCommandEncoderWithDescriptor:d] : [cb blitCommandEncoder];
++        [self beginNative:3]; [self resetBindings];
++    } return native; }
 +- (BOOL)conformsToProtocol:(Protocol *)p { return p == @protocol(NX3Encoder) || p == @protocol(NX3RenderEncoder) || p == @protocol(NX3ComputeEncoder) || [super conformsToProtocol:p]; }
 +- (void)applyTable:(NX3Table *)table stage:(int)stage {
 +    if (!table) return;
@@ -404,7 +537,7 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +- (void)apply {
 +    if (kind == 1) { [self applyTable:vt stage:0]; [self applyTable:ft stage:1]; [self applyTable:ot stage:3]; [self applyTable:mt stage:4]; }
 +    else [self applyTable:ct stage:2];
-+    if (reflectedResources) return; // encode_args declared the actual pointees with their read/write usage.
++    if (fence || reflectedResources) return; // encode_args declared the actual pointees with their read/write usage.
 +    // useResources is an encoder declaration, not a per-draw operation. Repeat
 +    // only when an allocation/view adds a possible argument-buffer pointee.
 +    uint64_t generation = atomic_load_explicit(&nx3_resource_generation, memory_order_acquire);
@@ -431,6 +564,11 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +            if (declaredPipelineRead) atomic_fetch_add_explicit(&nx3_upgraded_batches, 1, memory_order_relaxed);
 +            [self declareResources:(split ? resourceSnapshot.other : resources) usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 +            if (split) [self declareResources:resourceSnapshot.sampled usage:MTLResourceUsageRead | MTLResourceUsageSample];
++        }
++        NX3FenceEpoch *epoch = resourceSnapshot->fenceEpoch;
++        if (epoch) {
++            atomic_fetch_add(&epoch->declarations[fence != nil],1);
++            atomic_fetch_add(&epoch->objects[fence != nil],resources.count);
 +        }
 +        atomic_fetch_add_explicit(&nx3_decl_objects, resources.count, memory_order_relaxed);
 +        if (!pipelineRead && split) atomic_fetch_add_explicit(&nx3_decl_sampled, resourceSnapshot.sampled.count, memory_order_relaxed);
@@ -483,7 +621,7 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +    if (s & MTLRenderStageObject) ot=table; if (s & MTLRenderStageMesh) mt=table;
 +}
 +- (void)setArgumentTable:(NX3Table *)table { if (ct != table) [self resetBindings]; ct = table; }
-+- (void)endEncoding { [native endEncoding]; native = nil; }
++- (void)endEncoding { [self finishNative]; }
 +// Queue-boundary visibility is supplied by classic tracked resource hazards.
 +// These calls occur at encoder boundaries; an intra-render memory barrier is
 +// neither equivalent nor legal with an after-fragment stage on Apple GPUs.
@@ -557,11 +695,33 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +@property(strong) id<MTLCommandQueue> queue;
 +@property(strong) id<MTLCommandBuffer> native;
 +@property(strong) NX3ResourceSnapshot *resources;
++@property(strong) NX3FenceQueue *fenceQueue;
++@property(readonly) id<MTLFence> fence;
++@property(strong) NX3FenceTicket *fenceTicket;
++- (void)beginCommandBufferWithAllocator:(id)a fenceTicket:(NX3FenceTicket *)ticket;
 +@end
 +@implementation NX3CommandBuffer
-+- (void)beginCommandBufferWithAllocator:(id)a { (void)a; self.native = [self.queue commandBuffer]; self.resources = [NX3ResourceSnapshot new]; }
++- (id<MTLFence>)fence { return self.fenceQueue ? self.fenceQueue->fence : nil; }
++- (void)beginCommandBufferWithAllocator:(id)a {
++    [self beginCommandBufferWithAllocator:a fenceTicket:self.fenceQueue ? nx3_fence_capture() : nil];
++}
++- (void)beginCommandBufferWithAllocator:(id)a fenceTicket:(NX3FenceTicket *)ticket {
++    (void)a;
++    self.native = [self.queue commandBuffer]; self.resources = [NX3ResourceSnapshot new];
++    NX3FenceQueue *state = self.fenceQueue;
++    if (!state || state->queue != self.queue || !ticket) return; // independent classic queues never share the replay fence
++    self.fenceTicket = ticket;
++    self.resources->fenceEpoch = ticket->epoch;
++    if (ticket->epoch->on) {
++        if (!self.native || !state->resident || !state->fence) { fprintf(stderr,"[m3fence] main queue missing command buffer, residency set, or fence\n"); abort(); }
++        self.resources->frameFence = state->fence;
++    }
++    [self.native addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        [ticket finish:done.status == MTLCommandBufferStatusError];
++    }];
++}
 +- (void)endCommandBuffer {}
-+- (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d { NX3Encoder *e = [NX3Encoder new]; e->cb = self.native; e->resourceSnapshot = self.resources; e->native = [self.native renderCommandEncoderWithDescriptor:d]; e->kind = 1; return e; }
++- (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d { NX3Encoder *e = [NX3Encoder new]; e->cb = self.native; e->resourceSnapshot = self.resources; e->native = [self.native renderCommandEncoderWithDescriptor:d]; [e beginNative:1]; return e; }
 +- (id)computeCommandEncoder { NX3Encoder *e = [NX3Encoder new]; e->cb = self.native; e->resourceSnapshot = self.resources; e->kind = 2; return e; }
 +- (id)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d { NX3Encoder *e = [NX3Encoder new]; e->cb = self.native; e->resourceSnapshot = self.resources; [e openComputeWithDescriptor:d]; e->kind = 2; return e; }
 +- (NSString *)label { return self.native.label; }
@@ -576,26 +736,57 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +- (void)commit:(id<NX3CommandBuffer> const *)buffers count:(NSUInteger)count options:(NX3CommitOptions *)o;
 +- (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value;
 +- (void)waitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
-+- (void)addResidencySet:(id)set;
++- (void)addResidencySet:(id<MTLResidencySet>)set;
 +- (void)waitForDrawable:(id)drawable;
 +- (void)signalDrawable:(id)drawable;
 +@end
 +@interface NX3Queue : NSObject<NX3Queue>
 +@property(strong) id<MTLCommandQueue> native;
 +@property(strong) id<MTLCommandBuffer> last;
++@property(strong) NX3FenceQueue *fenceQueue;
++@property(readonly) id<MTLFence> fence;
 +@property(strong) dispatch_queue_t feedbackQueue;
 +@end
 +@implementation NX3Queue
++- (id<MTLFence>)fence { return self.fenceQueue ? self.fenceQueue->fence : nil; }
 +- (void)commit:(id<NX3CommandBuffer> const *)buffers count:(NSUInteger)n { [self commit:buffers count:n options:nil]; }
 +- (void)commit:(id<NX3CommandBuffer> const *)buffers count:(NSUInteger)n options:(NX3CommitOptions *)o {
-+    for (NSUInteger i = 0; i < n; i++) { NX3CommandBuffer *b = (NX3CommandBuffer *)buffers[i]; id<MTLCommandBuffer> cb = b.native; NSArray *handlers = [o.handlers copy]; dispatch_queue_t q = self.feedbackQueue;
++    for (NSUInteger i = 0; i < n; i++) { NX3CommandBuffer *b = (NX3CommandBuffer *)buffers[i]; id<MTLCommandBuffer> cb = b.native;
++        if (nx3_residency_fence_mode()) [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++            if (done.status != MTLCommandBufferStatusError) return;
++            NSError *e = done.error;
++            fprintf(stderr, "[m3res] GPU error cb=%p label=%s domain=%s code=%ld detail=%s info=%s\n",
++                    (__bridge void *)done, done.label.UTF8String ?: "-", e.domain.UTF8String ?: "-",
++                    (long)e.code, e.localizedDescription.UTF8String ?: "-", e.userInfo.description.UTF8String ?: "-");
++        }];
++        NSArray *handlers = [o.handlers copy]; dispatch_queue_t q = self.feedbackQueue;
 +        if (handlers.count) [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { NX3Feedback *f = [NX3Feedback new]; f.buffer = done; dispatch_block_t invoke = ^{ for (void (^block)(id<NX3Feedback>) in handlers) block(f); }; if (q) dispatch_async(q, invoke); else invoke(); }];
-+        [cb commit]; self.last = cb;
++        NX3FenceQueue *state = self.fenceQueue;
++        if (nx3_residency_fence_mode() == 2 && state && state->queue == b.queue && b.fenceTicket) {
++            // OFF encoders do not update the fence. Complete all previously committed
++            // work of the other arm at a crossover, even if two producers submit out of order.
++            @synchronized(state) {
++                BOOL arm = b.resources->frameFence != nil;
++                dispatch_group_t group = state->gpuGroup;
++                if (state->hasArm && state->previousArm != arm) dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
++                state->hasArm = YES; state->previousArm = arm;
++                b.fenceTicket->gpuGroup = group; dispatch_group_enter(group);
++                [cb commit]; self.last = cb;
++            }
++        } else { [cb commit]; self.last = cb; }
 +    }
 +}
 +- (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)v { id<MTLCommandBuffer> cb = [self.native commandBuffer]; [cb encodeSignalEvent:event value:v]; [cb commit]; self.last = cb; }
 +- (void)waitForEvent:(id<MTLEvent>)event value:(uint64_t)v { id<MTLCommandBuffer> cb = [self.native commandBuffer]; [cb encodeWaitForEvent:event value:v]; [cb commit]; self.last = cb; }
-+- (void)addResidencySet:(id)set { (void)set; } // Every indirectly bound resource is declared by NX3Encoder.apply.
++- (void)addResidencySet:(id<MTLResidencySet>)set {
++    if (!set) return;
++    NX3FenceQueue *s = self.fenceQueue;
++    if (!s || s->queue != self.native) { fprintf(stderr,"[m3fence] residency set attached to unexpected queue\n"); abort(); }
++    @synchronized(s) {
++        if (s->resident == set) return;
++        [self.native addResidencySet:set]; s->resident = set;
++    }
++}
 +- (void)waitForDrawable:(id)d { (void)d; } // Classic CAMetalDrawable acquisition owns availability.
 +- (void)signalDrawable:(id)d {
 +    (void)d;
@@ -608,6 +799,7 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +@end
 +
 +@interface NX3Device : NSObject
++@property(strong) NX3FenceQueue *fenceQueue;
 +@property(strong) id<MTLDevice> native;
 +@property(strong) id<MTLCommandQueue> queue;
 +@end
@@ -616,10 +808,20 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +// The replay queue is fixed at initialization. Diagnostics and other graphics
 +// APIs can request independent classic queues without moving replay submissions.
 +- (id)newCommandQueue { id<MTLCommandQueue> q = [self.native newCommandQueue]; if (!self.queue) self.queue = q; return q; }
-+- (id)newMTL4CommandQueueWithDescriptor:(NX3QueueDescriptor *)d error:(NSError **)error { (void)error; NX3Queue *q = [NX3Queue new]; if (!self.queue) self.queue = [self.native newCommandQueue]; q.native = self.queue; q.feedbackQueue = d.feedbackQueue; return q; }
++- (id)newMTL4CommandQueueWithDescriptor:(NX3QueueDescriptor *)d error:(NSError **)error {
++    (void)error; NX3Queue *q = [NX3Queue new];
++    if (!self.queue) self.queue = [self.native newCommandQueue];
++    if (!self.fenceQueue) {
++        NX3FenceQueue *s = [NX3FenceQueue new]; s->queue = self.queue;
++        if (nx3_residency_fence_mode()) { s->fence = [self.native newFence]; if (!s->fence) { fprintf(stderr,"[m3fence] main queue could not create MTLFence\n"); abort(); } }
++        if (nx3_residency_fence_mode() == 2) s->gpuGroup = dispatch_group_create();
++        self.fenceQueue = s;
++    }
++    q.fenceQueue = self.fenceQueue; q.native = self.queue; q.feedbackQueue = d.feedbackQueue; return q;
++}
 +- (id)newCommandAllocatorWithDescriptor:(id)d error:(NSError **)error { (void)d; (void)error; return [NX3Allocator new]; }
 +- (id)newCommandAllocator { return [NX3Allocator new]; }
-+- (id)newCommandBuffer { NX3CommandBuffer *cb = [NX3CommandBuffer new]; cb.queue = self.queue; return cb; }
++- (id)newCommandBuffer { NX3CommandBuffer *cb = [NX3CommandBuffer new]; cb.queue = self.queue; cb.fenceQueue = self.fenceQueue; return cb; }
 +- (id)newArgumentTableWithDescriptor:(id)d error:(NSError **)error { (void)d; (void)error; return [NX3Table new]; }
 +- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
 +    MTLRenderPipelineReflection *reflection = nil;
@@ -874,10 +1076,10 @@ index 0000000000000000000000000000000000000000..01ca3bc053050349db6b3cb6807e6f0f
 +}
 diff --git a/dm/gfx/nvn/nvn_metal3_pass_profile.inc b/dm/gfx/nvn/nvn_metal3_pass_profile.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..0960768dabe90304bbc3ae447695f8fc80316472
+index 0000000000000000000000000000000000000000..8a36f6ebaf68cf9cb566d21aefcb157960b8aa8a
 --- /dev/null
 +++ b/dm/gfx/nvn/nvn_metal3_pass_profile.inc
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,231 @@
 +// One guest frame; one collection per recorded main-command-buffer segment.
 +#include <math.h>
 +typedef struct {
@@ -885,7 +1087,7 @@ index 0000000000000000000000000000000000000000..0960768dabe90304bbc3ae447695f8fc
 +    NSUInteger width, height, colors, colorFormat, depthFormat;
 +} NX3ProfilePass;
 +typedef struct { MTLTimestamp cpu, gpu; double hostLo, hostHi; } NX3ProfileClock;
-+typedef struct { NSUInteger slot, dispatches, guestDispatches; } NX3ProfileCompute;
++typedef struct { NSUInteger slot, dispatches, guestDispatches; BOOL blit; } NX3ProfileCompute;
 +
 +static NX3ProfileClock nx3_clock_sample(id<MTLDevice> device) {
 +    NX3ProfileClock clock = {0};
@@ -915,28 +1117,44 @@ index 0000000000000000000000000000000000000000..0960768dabe90304bbc3ae447695f8fc
 +@property(nonatomic, strong) id<MTLCounterSampleBuffer> counters, computeCounters;
 +// The producer writes render rows, the encode thread writes compute rows. Both finish before commit.
 +@property(nonatomic, strong) NSMutableData *rows, *computeRows;
-+@property(nonatomic) NSUInteger computeSlots;
++@property(nonatomic) NSUInteger computeSlots, blitCount;
++@property(nonatomic) BOOL observedFromBegin;
 +@property(nonatomic, copy) NSString *nextGuestShader;
 +@end
 +@implementation NX3ProfileBatch
-+- (MTLComputePassDescriptor *)computeDescriptor:(MTLComputePassDescriptor *)original encoderNumber:(NSUInteger *)number {
++// One pair per existing native copy or compute encoder. A missing counter does
++// not prevent recording its existence, and the guest's encoder is never split.
++- (NX3ProfileCompute *)addEncoder:(BOOL)blit number:(NSUInteger *)number {
 +    if (!_computeRows) {
 +        _computeRows = [NSMutableData data];
 +        if (_counters) _computeCounters = nx3_stage_counters(_device);
 +    }
-+    *number = _computeRows.length / sizeof(NX3ProfileCompute) + 1;
-+    NX3ProfileCompute row = { .slot = NSNotFound };
-+    MTLComputePassDescriptor *d = original;
-+    if (_computeCounters && _computeSlots + 2 <= PG_SLOTS) {
-+        d = d ?: [MTLComputePassDescriptor computePassDescriptor];
-+        MTLComputePassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
-+        if (a && !a.sampleBuffer) {
-+            row.slot = _computeSlots;
-+            a.sampleBuffer = _computeCounters; a.startOfEncoderSampleIndex = _computeSlots++;
-+            a.endOfEncoderSampleIndex = _computeSlots++;
-+        }
-+    }
++    NSUInteger idInSegment = _computeRows.length / sizeof(NX3ProfileCompute) + 1;
++    if (number) *number = idInSegment;
++    NX3ProfileCompute row = { .slot=NSNotFound, .blit=blit };
++    if (blit) _blitCount++;
 +    [_computeRows appendBytes:&row length:sizeof row];
++    return (NX3ProfileCompute *)_computeRows.mutableBytes + idInSegment-1;
++}
++- (MTLComputePassDescriptor *)computeDescriptor:(MTLComputePassDescriptor *)original encoderNumber:(NSUInteger *)number {
++    NX3ProfileCompute *row = [self addEncoder:NO number:number];
++    if (!_computeCounters || _computeSlots+2 > PG_SLOTS) return original;
++    MTLComputePassDescriptor *d = original ?: [MTLComputePassDescriptor computePassDescriptor];
++    MTLComputePassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
++    if (a && !a.sampleBuffer) {
++        row->slot = _computeSlots; a.sampleBuffer = _computeCounters;
++        a.startOfEncoderSampleIndex = _computeSlots++; a.endOfEncoderSampleIndex = _computeSlots++;
++    }
++    return d;
++}
++- (MTLBlitPassDescriptor *)blitDescriptor {
++    NX3ProfileCompute *row = [self addEncoder:YES number:NULL];
++    if (!_computeCounters || _computeSlots+2 > PG_SLOTS) return nil;
++    MTLBlitPassDescriptor *d = [MTLBlitPassDescriptor blitPassDescriptor];
++    MTLBlitPassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
++    if (!a) return nil;
++    row->slot = _computeSlots; a.sampleBuffer = _computeCounters;
++    a.startOfEncoderSampleIndex = _computeSlots++; a.endOfEncoderSampleIndex = _computeSlots++;
 +    return d;
 +}
 +- (void)dispatchOnEncoder:(NSUInteger)number issued:(BOOL)issued gridKind:(const char *)kind groups:(MTLSize)g threads:(MTLSize)t {
@@ -969,9 +1187,9 @@ index 0000000000000000000000000000000000000000..0960768dabe90304bbc3ae447695f8fc
 +static void nx3_profile_results(NX3ProfileBatch *batch, BOOL completed, NX3ProfileClock end, double cbStart, double cbEnd) {
 +    NX3ProfileClock start = batch.start;
 +    NSUInteger n = batch.rows.length / sizeof(NX3ProfilePass), nc = batch.computeRows.length / sizeof(NX3ProfileCompute);
-+    MLOG("[m3cb] frame=%llu segment=%llu completed=%d cb_start_s=%.9f cb_end_s=%.9f cpu0=%llu gpu0=%llu cpu1=%llu gpu1=%llu host0_lo_s=%.9f host0_hi_s=%.9f host1_lo_s=%.9f host1_hi_s=%.9f render_samples=%lu compute_encoders=%lu",
++    MLOG("[m3cb] frame=%llu segment=%llu completed=%d cb_start_s=%.9f cb_end_s=%.9f cpu0=%llu gpu0=%llu cpu1=%llu gpu1=%llu host0_lo_s=%.9f host0_hi_s=%.9f host1_lo_s=%.9f host1_hi_s=%.9f render_samples=%lu compute_encoders=%lu blit_encoders=%lu from_segment_begin=%d",
 +         batch.frame, batch.segment, completed, cbStart, cbEnd, (unsigned long long)start.cpu, (unsigned long long)start.gpu,
-+         (unsigned long long)end.cpu, (unsigned long long)end.gpu, start.hostLo, start.hostHi, end.hostLo, end.hostHi, (unsigned long)n, (unsigned long)nc);
++         (unsigned long long)end.cpu, (unsigned long long)end.gpu, start.hostLo, start.hostHi, end.hostLo, end.hostHi, (unsigned long)n, (unsigned long)(nc-batch.blitCount), (unsigned long)batch.blitCount, batch.observedFromBegin);
 +    double msPerTick = end.cpu > start.cpu && end.gpu > start.gpu ? (double)(end.cpu - start.cpu) / (end.gpu - start.gpu) / 1e6 : 0;
 +    NSData *data = completed && n ? [batch.counters resolveCounterRange:NSMakeRange(0, 4*n)] : nil;
 +    const MTLCounterResultTimestamp *samples = data.bytes;
@@ -1001,6 +1219,13 @@ index 0000000000000000000000000000000000000000..0960768dabe90304bbc3ae447695f8fc
 +            begin=csamples[row.slot].timestamp; finish=csamples[row.slot+1].timestamp;
 +        }
 +        BOOL valid = msPerTick > 0 && nx3_profile_interval(begin,finish,start.gpu,end.gpu);
++        if (row.blit) {
++            MLOG("[m3blit] frame=%llu segment=%llu encoder=%lu timing=%s encoder_ms=%.4f begin_gpu=%llu end_gpu=%llu begin_cb_ms=%.4f end_cb_ms=%.4f",
++                 batch.frame,batch.segment,(unsigned long)i+1,valid ? "valid" : "unavailable",
++                 valid ? (finish-begin)*msPerTick : -1.,(unsigned long long)begin,(unsigned long long)finish,
++                 nx3_cb_relative(begin,start,end,cbStart),nx3_cb_relative(finish,start,end,cbStart));
++            continue;
++        }
 +        MLOG("[m3compute] frame=%llu segment=%llu encoder=%lu dispatches=%lu guest_dispatches=%lu timing=%s encoder_ms=%.4f begin_gpu=%llu end_gpu=%llu begin_cb_ms=%.4f end_cb_ms=%.4f",
 +             batch.frame, batch.segment, (unsigned long)i+1, (unsigned long)row.dispatches, (unsigned long)row.guestDispatches, valid ? "valid" : "unavailable",
 +             valid ? (finish-begin)*msPerTick : -1., (unsigned long long)begin, (unsigned long long)finish,
@@ -1008,17 +1233,19 @@ index 0000000000000000000000000000000000000000..0960768dabe90304bbc3ae447695f8fc
 +    }
 +}
 +
-+static long nx3_profile_target(void) {
-+    static long target = -2;
-+    if (target == -2) {
-+        const char *s = getenv("DM_NVN_M3_PASS_FRAME"); char *end = NULL;
-+        target = -1;
-+        if (s && *s >= '0' && *s <= '9') {
-+            errno = 0; long f = strtol(s, &end, 10);
-+            if (!errno && *end == '\0') target = f;
-+        }
++static long nx3_profile_env_frame(const char *name) {
++    const char *s = getenv(name); char *end = NULL;
++    if (!s || *s < '0' || *s > '9') return -1;
++    errno = 0; long frame = strtol(s,&end,10);
++    return errno || *end ? -1 : frame;
++}
++static long nx3_frames[2] = {-2,-1};
++static inline BOOL nx3_profile_enabled(void) {
++    if (__builtin_expect(nx3_frames[0] == -2, 0)) {
++        nx3_frames[0] = nx3_profile_env_frame("DM_NVN_M3_PASS_FRAME");
++        nx3_frames[1] = nx3_profile_env_frame("DM_NVN_M3_PASS_FRAME2");
 +    }
-+    return target;
++    return nx3_frames[0] >= 0 || nx3_frames[1] >= 0;
 +}
 +static char nx3_batch_key;
 +static NX3ProfileBatch *nx3_profile_batch(id<MTL4CommandBuffer> segment, unsigned long long frame) {
@@ -1047,15 +1274,14 @@ index 0000000000000000000000000000000000000000..0960768dabe90304bbc3ae447695f8fc
 +    return batch;
 +}
 +static NX3ProfileBatch *nx3_selected_batch(void) {
-+    long target = nx3_profile_target();
-+    if (__builtin_expect(target < 0, 1)) return nil;
++    if (__builtin_expect(!nx3_profile_enabled(), 1)) return nil;
 +    unsigned long long frame = atomic_load(&g_cur_frame);
-+    if (frame != (unsigned long long)target || !g_cb) return nil;
++    if ((frame != (uint64_t)nx3_frames[0] && frame != (uint64_t)nx3_frames[1]) || !g_cb) return nil;
 +    return nx3_profile_batch(g_cb, frame);
 +}
-+static void nx3_profile_current_segment(void) { (void)nx3_selected_batch(); }
++static void nx3_profile_current_segment(void) { nx3_selected_batch().observedFromBegin = YES; }
 +static void nx3_profile_tag(uint64_t attributed, const char *kind) {
-+    if (__builtin_expect(nx3_profile_target() < 0, 1)) return;
++    if (__builtin_expect(!nx3_profile_enabled(), 1)) return;
 +    NX3ProfileBatch *batch = nx3_selected_batch() ?: objc_getAssociatedObject(g_cb, &nx3_batch_key);
 +    if (batch) MLOG("[m3tag] frame=%llu segment=%llu attributed_frame=%llu kind=%s",batch.frame,batch.segment,(unsigned long long)attributed,kind);
 +}
@@ -1085,11 +1311,90 @@ index 0000000000000000000000000000000000000000..0960768dabe90304bbc3ae447695f8fc
 +    a.sampleBuffer=batch.counters; a.startOfVertexSampleIndex=slot; a.endOfVertexSampleIndex=slot+1;
 +    a.startOfFragmentSampleIndex=slot+2; a.endOfFragmentSampleIndex=slot+3;
 +}
+diff --git a/dm/gfx/nvn/nvn_metal3_residency.inc b/dm/gfx/nvn/nvn_metal3_residency.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d065487b375e07b510a0d91fce2ee744ffbb89ce
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_metal3_residency.inc
+@@ -0,0 +1,73 @@
++// The named owner is retired by the host. An exported view is a separate
++// lifetime: the set owns its base (not the view), and sibling views share it.
++static NSHashTable *g_m3_named;
++static NSCountedSet *g_m3_pins, *g_m3_scoped;
++static NSMutableArray *g_m3_retiring;
++static char g_m3_alias_key;
++static void nx3_drop_unused_locked(id<MTLAllocation> owner) {
++    if ([g_m3_named containsObject:owner] || [g_m3_pins countForObject:owner] ||
++        ![g_res_objects containsObject:owner]) return;
++    // A native set can release the last reference while commit holds the mutex.
++    // Some allocation owners retire another object from -dealloc.
++    if (!g_m3_retiring) g_m3_retiring = [NSMutableArray array];
++    [g_m3_retiring addObject:owner];
++    res_stage_remove_locked(owner);
++}
++@interface NX3ResidencyPin : NSObject { @public id<MTLAllocation> owner; BOOL scoped; } @end
++@implementation NX3ResidencyPin
++- (void)dealloc {
++    pthread_mutex_lock(&g_res_mu);
++    if (scoped) [g_m3_scoped removeObject:owner];
++    [g_m3_pins removeObject:owner]; nx3_drop_unused_locked(owner);
++    pthread_mutex_unlock(&g_res_mu);
++}
++@end
++static NX3ResidencyPin *nx3_pin_locked(id<MTLAllocation> owner, int line, BOOL scoped) {
++    if (!g_m3_pins) g_m3_pins = [NSCountedSet set];
++    [g_m3_pins addObject:owner]; res_stage_add_locked(owner,line);
++    if (scoped) {
++        if (!g_m3_scoped) g_m3_scoped = [NSCountedSet set];
++        [g_m3_scoped addObject:owner];
++    }
++    NX3ResidencyPin *pin = [NX3ResidencyPin new]; pin->owner = owner; pin->scoped = scoped; return pin;
++}
++static void nx3_alias_locked(id object, id<MTLAllocation> owner, int line) {
++    if (!objc_getAssociatedObject(object, &g_m3_alias_key))
++        objc_setAssociatedObject(object, &g_m3_alias_key, nx3_pin_locked(owner,line,NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++static void nx3_publish_texture(id object) { @autoreleasepool {
++    if (!g_res || ![object conformsToProtocol:@protocol(MTLTexture)]) return;
++    id<MTLAllocation> owner = nx3_residency_owner(object);
++    pthread_mutex_lock(&g_res_mu);
++    if (owner != object) nx3_alias_locked(object,owner,__LINE__);
++    BOOL resident = [g_res_objects containsObject:owner] && (owner != object || [g_m3_named containsObject:owner] || [g_m3_scoped countForObject:owner]);
++    pthread_mutex_unlock(&g_res_mu);
++    if (!resident) MDIE("missing Metal3 residency at indirect texture export: object=%p allocation=%p resource_id=%#llx format=%lu",
++                        (__bridge void *)object, (__bridge void *)owner,
++                        (unsigned long long)[(id<MTLTexture>)object gpuResourceID]._impl,
++                        (unsigned long)((id<MTLTexture>)object).pixelFormat);
++} }
++static NX3ResidencyPin *nx3_pin_until_callback(id resource) {
++    if (!g_res || !resource) return nil;
++    pthread_mutex_lock(&g_res_mu);
++    NX3ResidencyPin *pin = nx3_pin_locked(nx3_residency_owner(resource),__LINE__,YES);
++    pthread_mutex_unlock(&g_res_mu);
++    return pin;
++}
++static void nx3_res_add_live(id allocation, int line) { @autoreleasepool {
++    id<MTLAllocation> owner = nx3_residency_owner(allocation);
++    if (!owner) return;
++    pthread_mutex_lock(&g_res_mu);
++    if (owner != allocation) nx3_alias_locked(allocation,owner,line);
++    else {
++        if (!g_m3_named) g_m3_named = [NSHashTable weakObjectsHashTable];
++        [g_m3_named addObject:owner]; res_stage_add_locked(owner,line);
++    }
++    pthread_mutex_unlock(&g_res_mu);
++} }
++static void nx3_res_retire_live(id allocation) { @autoreleasepool {
++    if (!allocation || nx3_residency_owner(allocation) != allocation) return;
++    pthread_mutex_lock(&g_res_mu);
++    [g_m3_named removeObject:allocation]; nx3_drop_unused_locked(allocation);
++    pthread_mutex_unlock(&g_res_mu);
++} }
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c4e019d80 100644
+index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440de3b6f73 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -73,6 +73,26 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
+@@ -73,6 +73,29 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
  #include <objc/runtime.h>
  #include <objc/message.h>
  // Function parameters in this file are never retained again in the callee (the caller / global tables already hold them, and lifetime is guaranteed by defer_obj_release): saves a retain / release pair per call on the hot path
@@ -1107,36 +1412,112 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
 +#endif
 +// Texture views and buffer-backed textures bypass the device proxy. Track the
 +// actual descriptor before caching its ID, while preserving the native ABI.
++#if DM_METAL3
++static void nx3_publish_texture(id object);
++#endif
 +static inline MTLResourceID mtl_resource_id(id object) {
 +#if DM_METAL3
-+    nx3_register(object);
++    nx3_publish_texture(object); nx3_register(object);
 +#endif
 +    return [(id<MTLTexture>)object gpuResourceID];
 +}
  #pragma clang attribute push(__attribute__((objc_externally_retained)), apply_to = function)
  
  #define MLOG(...) do { flockfile(stderr); fprintf(stderr, "[dm] [nvn-mtl] " __VA_ARGS__); fputc('\n', stderr); funlockfile(stderr); } while (0)   // one line under one lock, as LOG (dm.h)
-@@ -224,6 +244,9 @@ enum { RS_SITES = 16 }; static struct { int line; uint64_t n, bytes; } g_rs_site
+@@ -222,28 +245,39 @@ enum { RS_SITES = 16 }; static struct { int line; uint64_t n, bytes; } g_rs_site
+ #define res_add(r) res_add_at((r), __LINE__)
+ // Both run on guest threads too (pool_res from mtl_addr, uploads), whose implicit autorelease pools never drain; containsObject: / removeObject: on a weak NSHashTable leave the object
  // autoreleased in the calling thread's pool (measured in a standalone test: the object outlived its last strong reference until the thread ended), so each has a pool of its own
- static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepool {
-     if (!allocation) return;
+-static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepool {
+-    if (!allocation) return;
+-    // An indirectly addressed placed texture needs its heap resident. The heap owner below removes it only after the last texture/view has gone.
+-    id<MTLAllocation> r = [(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap ? (id)((id<MTLResource>)allocation).heap : allocation;
+-    pthread_mutex_lock(&g_res_mu);
++static void res_stage_add_locked(id<MTLAllocation> r, int line) {
+     if (!g_res_objects) g_res_objects = [NSHashTable weakObjectsHashTable];
+-    if ([g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); return; }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
++    if ([g_res_objects containsObject:r]) return;   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
+     { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += r.allocatedSize; }
+     [g_res addAllocation:(id<MTLAllocation>)r];
+     [g_res_objects addObject:r];
+     g_res_dirty = 1;
+-    pthread_mutex_unlock(&g_res_mu);
+-} }
+-static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
+-    if (!r) return;
+-    if ([(id)r conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)r).heap) return;
+-    pthread_mutex_lock(&g_res_mu);
+-    if (![g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); return; }
+-    [g_res removeAllocation:(id<MTLAllocation>)r];
++}
++static void res_stage_remove_locked(id<MTLAllocation> r) {
++    if (![g_res_objects containsObject:r]) return;
++    [g_res removeAllocation:r];
+     [g_res_objects removeObject:r];
+     g_res_dirty = 1; g_rs_rm++;
+-    pthread_mutex_unlock(&g_res_mu);
++}
 +#if DM_METAL3
++#include "nvn_metal3_residency.inc"
++#endif
++static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepool {
++    if (!allocation) return;
++#if DM_METAL3
++    if (g_res) { nx3_res_add_live(allocation,line); nx3_register(allocation); return; }
 +    nx3_register(allocation);
 +#endif
-     // An indirectly addressed placed texture needs its heap resident. The heap owner below removes it only after the last texture/view has gone.
-     id<MTLAllocation> r = [(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap ? (id)((id<MTLResource>)allocation).heap : allocation;
-     pthread_mutex_lock(&g_res_mu);
-@@ -236,6 +259,9 @@ static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepoo
-     pthread_mutex_unlock(&g_res_mu);
- } }
- static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
++    id<MTLAllocation> r = [(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap ? (id)((id<MTLResource>)allocation).heap : allocation;
++    pthread_mutex_lock(&g_res_mu); res_stage_add_locked(r,line); pthread_mutex_unlock(&g_res_mu);
++} }
++static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
 +#if DM_METAL3
++    if (g_res) { nx3_res_retire_live(r); return; }
 +    nx3_remove(r);
 +#endif
-     if (!r) return;
-     if ([(id)r conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)r).heap) return;
++    if (!r || ([(id)r conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)r).heap)) return;
++    pthread_mutex_lock(&g_res_mu); res_stage_remove_locked(r); pthread_mutex_unlock(&g_res_mu);
+ } }
+ @interface NvImageHeap : NSObject { @public id<MTLHeap> heap; } @end
+ @implementation NvImageHeap
+@@ -276,14 +310,37 @@ static void res_check(id r, const char *what, int reg) {
+     if (is_tex) { id<MTLTexture> t = (id<MTLTexture>)a; while (t.parentTexture) { t = t.parentTexture; hops++; } a = t.buffer ? (id<MTLResource>)t.buffer : (id<MTLResource>)t; }
+     if (a != r) { pthread_mutex_lock(&g_res_mu); res_use_note(a, what); pthread_mutex_unlock(&g_res_mu); }
+     pthread_mutex_lock(&g_res_mu); int ok = [g_res_objects containsObject:a.heap ? (id)a.heap : a]; pthread_mutex_unlock(&g_res_mu);
++#if DM_METAL3
++    if (!ok && g_res) MDIE("missing Metal3 residency: binding=%s slot=%d descriptor=%p owner=%p buffer_gpu_address=%#llx texture_resource_id=%#llx",
++                            what,reg,(__bridge void *)r,(__bridge void *)a,
++                            (unsigned long long)([a conformsToProtocol:@protocol(MTLBuffer)] ? ((id<MTLBuffer>)a).gpuAddress : 0),
++                            (unsigned long long)(is_tex ? [(id<MTLTexture>)r gpuResourceID]._impl : 0));
++#endif
+     if (!ok) { nbad++; id<MTLTexture> t = is_tex ? (id<MTLTexture>)r : nil;
+         MLOG("[RED] missing residency #%d: %s slot %d %s %p (parent chain %d deep) allocated %lu B storage mode %lu%s", nbad, what, reg, is_tex ? "texture" : "buffer", (__bridge void *)a, hops, (unsigned long)a.allocatedSize, (unsigned long)a.storageMode,
+              t ? [NSString stringWithFormat:@" format %lu %lux%lu type %lu usage %#lx", (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.textureType, (unsigned long)t.usage].UTF8String : ""); }
+ }
+ static void res_commit(void) {
++#if DM_METAL3
++    __attribute__((objc_precise_lifetime)) NSArray *retired = nil;
++#endif
      pthread_mutex_lock(&g_res_mu);
-@@ -324,6 +350,15 @@ void mtl_res_stats(char *out, size_t n) {
+     if (g_res_dirty) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); [g_res commit]; g_res_dirty = 0; g_rs_commits++; g_rs_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; }
++#if DM_METAL3
++    retired = g_m3_retiring; g_m3_retiring = nil;
++#endif
+     pthread_mutex_unlock(&g_res_mu);
++#if DM_METAL3
++    if (retired.count) {
++        // Recheck under registry -> residency lock. A resource can be exported
++        // again while an older retirement awaits commit; keep its new mapping.
++        [nx3_registry_lock lock];
++        pthread_mutex_lock(&g_res_mu);
++        for (id owner in retired) if (![g_res_objects containsObject:owner]) nx3_remove(owner);
++        pthread_mutex_unlock(&g_res_mu);
++        [nx3_registry_lock unlock];
++    }
++#endif
+ }
+ // What the residency set holds: totals by kind and the largest objects. At the first GPU out-of-memory error (the error names none of them), and for DM_CTL "restop" (hle_hid.c). The set holds
+ // the game's pools (shared buffers over guest memory), textures, heaps and staging alike
+@@ -324,6 +381,15 @@ void mtl_res_stats(char *out, size_t n) {
      if (o < n) snprintf(out + o, n - o, "), removed %llu, %lu allocations in the set (%.0f MB)", (unsigned long long)g_rs_rm, g_res ? (unsigned long)g_res.allocationCount : 0ul, g_res ? g_res.allocatedSize / 1048576.0 : 0.0);
      memset(g_rs_site, 0, sizeof g_rs_site); g_rs_rm = g_rs_commits = g_rs_commit_ns = 0;
      pthread_mutex_unlock(&g_res_mu);
@@ -1152,7 +1533,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  }
  
  @interface NvDeferredRelease : NSObject { @public id object; uint64_t fence; int keep_resident; } @end
-@@ -452,13 +487,26 @@ void mtl_init(void) {
+@@ -452,13 +518,33 @@ void mtl_init(void) {
      const char *latency = getenv("DM_PRESENT_LATENCY");
      if (latency && atoi(latency) > 0) g_present_latency = atoi(latency);
      g_res_check_on = getenv("DM_RES_CHECK") != NULL;
@@ -1173,13 +1554,20 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
 +    NX3QueueDescriptor *qd = [NX3QueueDescriptor new]; qd.feedbackQueue = g_feedback_q;
 +    g_q4 = (id)[(NX3Device *)g_dev newMTL4CommandQueueWithDescriptor:qd error:&re];
 +    if (!g_q4) MDIE("classic Metal queue unavailable");
++    if (nx3_residency_fence_mode()) {
++        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new]; rd.initialCapacity = 4096;
++        rd.label = @"NX3 replay resources";
++        g_res = [((NX3Device *)g_dev).native newResidencySetWithDescriptor:rd error:&re];
++        if (!g_res) MDIE("Metal3 residency set creation failed: %s code=%ld %s", re.domain.UTF8String ?: "-", (long)re.code, re.localizedDescription.UTF8String ?: "-");
++        [g_q4 addResidencySet:g_res]; // g_q4.native == g_q; attach this set exactly once
++    }
 +    if (!g_dev.supportsBCTextureCompression) MDIE("classic backend currently requires BC textures (A17 Pro or later)");
 +    MLOG("EXPERIMENTAL classic Metal replay: iOS 18, runtime validation pending");
 +#else
      NSError *re = nil; const char *no4 = NULL;
      if (getenv("DM_TEST_NO_METAL4")) no4 = "DM_TEST_NO_METAL4";   // test switch: as on a virtual Mac; not set in the product
      else if (![g_dev supportsFamily:MTLGPUFamilyMetal4]) no4 = "no Metal 4 GPU family";
-@@ -489,6 +537,7 @@ void mtl_init(void) {
+@@ -489,6 +575,7 @@ void mtl_init(void) {
      if (!g_dev.supportsBCTextureCompression) MDIE("the Metal device %s has no BC texture formats, which the games' textures use and the host does not decompress: an iPhone needs an A17 Pro or later, an iPad an M1 or later", g_dev.name.UTF8String);
      [g_q addResidencySet:g_res];
      [g_q4 addResidencySet:g_res];
@@ -1187,7 +1575,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
      g_alloc_n = 3;
      for (int i = 0; i < 3; i++) {
-@@ -927,6 +976,10 @@ static zskip_zero g_zskip_zero[4096]; static int g_zskip_n, g_zskip_count;
+@@ -927,6 +1014,10 @@ static zskip_zero g_zskip_zero[4096]; static int g_zskip_n, g_zskip_count;
  static zskip_zero g_zskip_cand[8]; static uint8_t g_zskip_cand_ok[8];
  static void zskip_clear(void);
  static int tbdr_on(void);
@@ -1198,7 +1586,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  static id g_cb;
  static id<MTL4ComputeCommandEncoder> g_blit;
  // Buffer operations may use distinct Metal GPU addresses for one allocation
-@@ -999,6 +1052,9 @@ void mtl_sub_begin(void) {
+@@ -999,6 +1090,9 @@ void mtl_sub_begin(void) {
      g_alloc_cur = alloc_i;
      [g_alloc4[alloc_i] reset];
      [g_cb beginCommandBufferWithAllocator:g_alloc4[alloc_i]];
@@ -1208,7 +1596,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      ts_sub_begin();
      g_commit_blocks = [NSMutableArray array];
      // The overflow buffer created when the previous submission ran out of slots (see g_vis_n >= VIS_SLOTS): retire it. It used to be just cleared here and stayed in the residency set for good (from d2r-mobile 2eb575877)
-@@ -1066,6 +1122,9 @@ static _Atomic int g_gp_busy;   // a periodic profile's report has not been prin
+@@ -1066,6 +1160,9 @@ static _Atomic int g_gp_busy;   // a periodic profile's report has not been prin
  static uint64_t g_bw_load, g_bw_store, g_gp_bw_l0, g_gp_bw_s0;   // the bandwidth ledger (defined with the pass statistics below) and its values at the last render pass end
  static uint64_t g_stat_pass, g_stat_draw; static _Atomic uint64_t g_cur_frame; static uint32_t g_seg; static uint32_t g_gp_copies, g_gp_disp, g_gp_ubd;   // copies / dispatches encoded (for the compute encoders' labels)
  static int gp_active(void) {
@@ -1218,7 +1606,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (__builtin_expect(g_gp_f0 == -1, 1)) return 0;
      if (g_gp_f0 == -2) { const char *e = getenv("DM_NVN_GPUPROF");
          if (e && !strncmp(e, "every:", 6)) { g_gp_every = atol(e + 6); g_gp_f0 = g_gp_every > 0 ? 0 : -1; if (g_gp_every > 0) MLOG("DM_NVN_GPUPROF: one frame in every %ld profiled", g_gp_every); }
-@@ -1593,7 +1652,11 @@ static uint64_t gpu_ticks(void) { uint64_t g = guest_ns(); if (!g) { struct time
+@@ -1593,7 +1690,11 @@ static uint64_t gpu_ticks(void) { uint64_t g = guest_ns(); if (!g) { struct time
  // so a game that waits for the fence reads one submission's reports together; a segment whose feedback has not arrived by then takes the last segment's times
  #define SEG_CLK_N 1024
  struct seg_clk { _Atomic int refs; _Atomic uint64_t t[SEG_CLK_N][2]; uint32_t nb; uint16_t b[SEG_CLK_N + 1]; };   // per submission (g_sclk, allocated at its first cut): guest ns of each cut segment's GPU start / end (0 = no feedback yet); b: with ts_on, the heap slots of the segment boundaries, segment k from b[k] to b[k + 1]
@@ -1231,7 +1619,20 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  static void seg_clk_put(seg_clk *c) { if (c && atomic_fetch_sub(&c->refs, 1) == 1) free(c); }
  static uint64_t gpu_s_guest_ns(double s) {   // a feedback GPU time (seconds on the mach absolute time base) on the guest clock; 0 when unknown
      static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-@@ -1840,6 +1903,9 @@ uint64_t mtl_sub_commit(void) {
+@@ -1727,7 +1828,11 @@ static void gpu_capture_frame(uint64_t f) {
+         else MLOG("[RED] DM_GPU_CAPTURE: the capture did not start: %s", err.localizedDescription.UTF8String);
+     } else if (g_cap_on && f >= (uint64_t)g_cap_f0 + (uint64_t)g_cap_n) { [m stopCapture]; g_cap_on = 0; g_cap_f0 = -1; gpu_thr = 0; MLOG("DM_GPU_CAPTURE: capture stopped at frame %llu (the trace is written in the background)", (unsigned long long)f); }
+ }
+-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); }
++void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f);
++#if DM_METAL3
++    else nx3_fence_frame(f);
++#endif
++    gpu_capture_frame(f); }
+ // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
+ // Old-queue command buffers go through gpu_tag_f; the Metal 4 main submission backfills in the feedback of mtl_sub_commit (when switching to Metal 4 all the call sites were lost and the GPU column of the timing line became empty)
+ static void gpu_tag_begin(uint64_t f) {
+@@ -1840,6 +1945,9 @@ uint64_t mtl_sub_commit(void) {
      atomic_fetch_add(&g_seg_inflight, 1);
      [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; atomic_fetch_sub(&g_seg_inflight, 1); for (dispatch_block_t block in commit_blocks) block(); }];
      uint64_t gpu_f = atomic_load(&g_cur_frame); gpu_tag_begin(gpu_f);
@@ -1241,7 +1642,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      NSString *cctx = @(cctx_snap());
      cbs_list *cbs = cbs_take();
      seg_clk *sc = g_sclk; uint32_t seg_last = g_seg; g_sclk = NULL;
-@@ -2936,6 +3002,13 @@ void mtl_sp_phys_gone(const void *mem, uint64_t size) {
+@@ -2936,6 +3044,13 @@ void mtl_sp_phys_gone(const void *mem, uint64_t size) {
  // A placement sparse texture for t, or nil when it does not qualify: a 2D texture or 2D array in a sparse pool, laid out in tiles whose shape is Metal's, each tiled level whole tiles,
  // its tail one Metal tile, and at least SP_MIN made whole. gpu: one the GPU writes (tex_mtl_'s GPU texture path, tex_desc(t, 0)), whose tiles get no upload
  static NvSparse *sparse_make(const tex_t *t, int gpu, __strong id<MTLTexture> *made) {
@@ -1255,7 +1656,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_SPARSE_TILES"); on = !e || atoi(e); }
      if (!on || !t->pool || !nvn_sparse_pool(t->pool) || !t->mem || (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != 4) || t->d.samples > 1 || rb_packed_shift(t->d.format)) return nil;
      uint32_t tw, th, td; int n = nvn_tex_sparse_tiles(&t->d, &tw, &th, &td);
-@@ -3088,7 +3161,11 @@ static void sparse_sync(NvSparse *s, const tex_t *t, int whole) {
+@@ -3088,7 +3203,11 @@ static void sparse_sync(NvSparse *s, const tex_t *t, int whole) {
          uint32_t h = k ? k - 1 : c.nheaps;
          if (!c.ops[h].n) continue;
          id<MTLHeap> heap = c.ops[h].heap; MTL4UpdateSparseTextureMappingOperation *op = c.ops[h].op; size_t n = c.ops[h].n;
@@ -1267,7 +1668,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      }
      free(c.ops);
      if (c.up && !s->gpu) { [g_up_texs addObject:stex]; if (!g_cb) up_flush(); }
-@@ -3890,7 +3967,13 @@ static pg_pass *pg_new(int kind, int nslot) {
+@@ -3890,7 +4009,13 @@ static pg_pass *pg_new(int kind, int nslot) {
      g_pg_used += nslot;
      return p;
  }
@@ -1281,7 +1682,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      (void)pd; (void)nc;
      return;
  #if 0
-@@ -4014,8 +4097,15 @@ enum { AB_MAXF = 4096 };
+@@ -4014,8 +4139,15 @@ enum { AB_MAXF = 4096 };
  static float g_ab_gpu[AB_MAXF], g_ab_fr[AB_MAXF]; static int g_ab_nf; static long g_ab_ph = -1; static uint64_t g_ab_bw0[2], g_ab_pass0, g_ab_f0;
  static uint64_t g_ab_bw1[2], g_ab_pass1, g_ab_f1;   // the counters at the switch to the current phase (taken in ab_frame), copied to *0 when the previous phase is reported
  static int flt_cmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
@@ -1297,7 +1698,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (atomic_load(&g_ab_phase) != ph || f % (uint64_t)g_ab_len == 0) { g_ab_bw1[0] = g_bw_load; g_ab_bw1[1] = g_bw_store; g_ab_pass1 = g_stat_pass; g_ab_f1 = f; }
      atomic_store(&g_ab_phase, ph);
  }
-@@ -4694,7 +4784,7 @@ static void shmap_read(void) {
+@@ -4694,7 +4826,7 @@ static void shmap_read(void) {
      MLOG("shader route B (translated Switch originals): shader map %lu entries (%s), metallib directory %s", (unsigned long)g_shmap.count, path.UTF8String, g_msl_dir.UTF8String);
  }
  
@@ -1306,7 +1707,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, range_ro, layer_out; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
      uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;
      uint8_t mesh_kind, mesh_notask; uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader, a mesh shader with no task, its workgroup's threads, its payload's bytes (dmsh_meshstage.py)
-@@ -4920,6 +5010,39 @@ static id<MTLFunction> fn_dev(id<MTLFunction> f) {
+@@ -4920,6 +5052,39 @@ static id<MTLFunction> fn_dev(id<MTLFunction> f) {
      }
  }
  // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
@@ -1346,7 +1747,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  static NvShader *shader_load(NSString *pc, int stage, int layer) {
      NSError *e = nil;
      NSData *jd = msl_data([NSString stringWithFormat:@"%@/%@.json", g_msl_dir, pc]);
-@@ -5011,6 +5134,15 @@ static NvShader *shader_load(NSString *pc, int stage, int layer) {
+@@ -5011,6 +5176,15 @@ static NvShader *shader_load(NSString *pc, int stage, int layer) {
          if (o->arg_len != (NSUInteger)(8 * (max_aid + 1)) || (o->arg_len & 7) || max_aid >= NVN_REFL_MAXARG)
              MDIE("shader %s has an unexpected argument buffer layout: encodedLength=%lu maxAid=%d", o->key, (unsigned long)o->arg_len, max_aid);
      }
@@ -1362,7 +1763,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (o->rf.has_c1) c1_store(o);
      NSString *ext = g_cb_ext[[pc hasSuffix:@"_b"] ? [pc substringToIndex:pc.length - 2] : pc];   // bytes each uniform slot can read (cb_len), storage slots never written (sb_ro)
      for (NSString *f in [ext componentsSeparatedByString:@" "]) { int r = 0, n = 0;
-@@ -5302,7 +5434,7 @@ static id<MTLTexture> tbuf_rows_copy(id<MTLTexture> t, MTLPixelFormat pf, uint32
+@@ -5302,7 +5476,7 @@ static id<MTLTexture> tbuf_rows_copy(id<MTLTexture> t, MTLPixelFormat pf, uint32
      id<MTLTexture> v = [ab newTextureWithDescriptor:d offset:ao bytesPerRow:row];
      if (!v) { RED_ONCE(138, "cannot make the aligned 2D rows of a texture buffer (%ux%u, row %u, pool offset %#zx)", w, h, row, off); return nil; }
      defer_obj_release(v);   // the arena is resident and recycled once the submission is done; the view goes then too
@@ -1371,7 +1772,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (!g_tb2_copy++) MLOG("texture buffer at pool offset %#zx (not a multiple of the %lu-byte linear-texture alignment) read through aligned rows %ux%u of %u bytes (first case)", off, (unsigned long)al, w, h, row);
      g_tb2_copy_bytes += n;
      return v;
-@@ -5355,7 +5487,7 @@ static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, int dpf, uint64_t *r
+@@ -5355,7 +5529,7 @@ static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, int dpf, uint64_t *r
      if (!v) { if (!g_tb2_fail++) MLOG("[RED] cannot create the 2D-row form of a texture buffer: %ux%u format %lu row %u bytes at pool offset %lu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long)t.bufferOffset); return nil; }
      if (!g_tb2_made++) MLOG("texture buffer read by wrapped 1D fetches: bound as %ux%u rows of %u bytes (texture ID %d, %lu elements; first case)", w, h, row, tid, (unsigned long)t.width);
      res_add(v);
@@ -1380,7 +1781,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if ((s = vc_set_for(ser, tt->pool))) { vc_rows_drop(s); s->rows = (void *)CFBridgingRetain(v); s->rows_of = (__bridge void *)t; s->rows_rid = *rid; s->rows_n = t.width; }
      else {   // a finalized texture's reads: kept by what they view
          if (g_tb2_gone[gi].v) { defer_obj_release((__bridge id)g_tb2_gone[gi].v); CFRelease(g_tb2_gone[gi].v); }
-@@ -5582,7 +5714,7 @@ static id<MTLTexture> tex_by_id(int tid) {   // Caller holds g_rmu
+@@ -5582,7 +5756,7 @@ static id<MTLTexture> tex_by_id(int tid) {   // Caller holds g_rmu
          }
          g_treg_transient[g_ntreg_transient++] = tid; rp->transient_sub = g_sub_serial;
      }
@@ -1389,7 +1790,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      return v;
  }
  // Hot-path object fetch: if the table entry is valid, return the table-held pointer directly (without ARC retain / autorelease), otherwise take the slow path to build / validate. Caller holds g_rmu.
-@@ -5635,7 +5767,7 @@ static id<MTLTexture> tex_fit(int tid, id<MTLTexture> t, MTLTextureType want, ui
+@@ -5635,7 +5809,7 @@ static id<MTLTexture> tex_fit(int tid, id<MTLTexture> t, MTLTextureType want, ui
      while (base.parentTexture) { l0 += base.parentRelativeLevel; s0 += base.parentRelativeSlice; base = base.parentTexture; }
      id<MTLTexture> v = [base newTextureViewWithPixelFormat:t.pixelFormat textureType:want levels:NSMakeRange(l0, t.mipmapLevelCount) slices:NSMakeRange(s0, ns) swizzle:t.swizzle];
      if (!v) { RED_ONCE(77, "cannot create a type-compatible texture view: %lu → %lu (texture ID %d)", (unsigned long)have, (unsigned long)want, tid); return nil; }
@@ -1398,7 +1799,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      *rid = r->alt_rid; return v;
  }
  // tex_fit for an element of a handle array (TEXD, TEXU arrays): every element is declared as the type of the one the shader picks, and the others hold whatever the slots or handles do.
-@@ -5705,7 +5837,7 @@ static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, uint64_t *rid)
+@@ -5705,7 +5879,7 @@ static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, uint64_t *rid)
      id<MTLTexture> v = [base newTextureViewWithPixelFormat:pf textureType:t.textureType levels:NSMakeRange(l0, t.mipmapLevelCount) slices:NSMakeRange(s0, ns)];
      if (!v) { RED_ONCE(107, "cannot create the image view of class %s (texture ID %d, Metal format %lu)", u ? "uint" : "int", tid, (unsigned long)t.pixelFormat); return nil; }
      { static int once; if (cls && !once++) MLOG("image read in another class than its texture: first case texture ID %d Metal format %lu → %lu", tid, (unsigned long)t.pixelFormat, (unsigned long)pf); }
@@ -1407,7 +1808,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      *rid = r->im_rid; return v;
  }
  // A 32-bit integer texture in a slot the shader declares float: a shader with no type answer declares float (the answer table cannot say: the texture's format is known only here), and Metroid Prime
-@@ -5729,7 +5861,7 @@ static id<MTLTexture> tex_float_fit(int tid, id<MTLTexture> t, uint64_t *rid) {
+@@ -5729,7 +5903,7 @@ static id<MTLTexture> tex_float_fit(int tid, id<MTLTexture> t, uint64_t *rid) {
      id<MTLTexture> v = [base newTextureViewWithPixelFormat:pf textureType:t.textureType levels:NSMakeRange(l0, t.mipmapLevelCount) slices:NSMakeRange(s0, ns) swizzle:t.swizzle];
      if (!v) { RED_ONCE(100, "cannot create the float view of an integer texture (texture ID %d, Metal format %lu)", tid, (unsigned long)t.pixelFormat); return nil; }
      { static int once; if (!once++) MLOG("integer texture sampled as float: first case texture ID %d Metal format %lu read through format %lu", tid, (unsigned long)t.pixelFormat, (unsigned long)pf); }
@@ -1416,7 +1817,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      *rid = r->im_rid; return v;
  }
  static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void **out) {
-@@ -5737,7 +5869,7 @@ static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void
+@@ -5737,7 +5911,7 @@ static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void
      if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == ep && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now())) { if (out) *out = g_treg[tid].view; return g_treg[tid].view_rid; }
      id<MTLTexture> t = tex_by_id(tid); if (out) *out = (__bridge void *)t;
      if (t && tid > 0 && tid < g_ntreg && (__bridge void *)t == g_treg[tid].view) return g_treg[tid].view_rid;   // the view tex_by_id kept: its resource ID without a message per ID (pool_gpu)
@@ -1425,7 +1826,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  }
  static MTLSamplerAddressMode wrapm(int w) {
      switch (w) { case 0: case 7: return MTLSamplerAddressModeClampToEdge; case 1: return MTLSamplerAddressModeRepeat;
-@@ -5771,10 +5903,10 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
+@@ -5771,10 +5945,10 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
      d.borderColor = (MTLSamplerBorderColor)bn;
      d.supportArgumentBuffers = YES;
      id<MTLSamplerState> s = [g_dev newSamplerStateWithDescriptor:d];
@@ -1438,7 +1839,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
          static int nlog; if (nlog++ < 16) MLOG("sampler ID %d: border colour %g,%g,%g,%g, which Metal lacks: Metal colour %d, corrected in the shaders through a twin of colour %d", sid, p.border[0], p.border[1], p.border[2], p.border[3], bn, bw);
      }
      return s;
-@@ -6866,6 +6998,9 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
+@@ -6866,6 +7040,9 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
  // app (DM_PSO_BUNDLE, pso_bundle_open). newArchiveWithURL maps a file on the Mac's internal disk (clean pages, not in the footprint) and reads one on an external drive into memory, whole and for the
  // whole run (Kirby Star Allies: 1.13 GB), and it offers no choice: docs/reference/memory.md
  static int pso4_on(void) {
@@ -1448,7 +1849,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      static int v = -1;
      if (v < 0) {
          const char *e = getenv("DM_PSO_MTL4");
-@@ -7214,9 +7349,15 @@ static void pbase_key_of(MTLRenderPipelineDescriptor *d, pbase_key *k) {
+@@ -7214,9 +7391,15 @@ static void pbase_key_of(MTLRenderPipelineDescriptor *d, pbase_key *k) {
  // A pipeline with no Metal 4 descriptor, through the MTLDevice: from specialized functions (fn_dev)
  static id<MTLRenderPipelineState> pso_build_dev(MTLRenderPipelineDescriptor *d, NSError **e) {
      id<MTLFunction> vf = fn_dev(d.vertexFunction), ff = fn_dev(d.fragmentFunction);
@@ -1467,7 +1868,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  }
  // newRenderPipelineDescriptorForSpecialization's descriptor, owned by the caller whatever the driver returns. Its new prefix promises a +1 object, and macOS 27.0 returns one. iOS 26.0
  // returns it autoreleased (23A341; on an iPad Pro M4 the method is -[AGXG16GFamilyRenderPipeline newRenderPipelineDescriptorForSpecialization] in AGXMetalG16G_B0, and an iPhone 16 Pro Max
-@@ -7602,7 +7743,10 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
+@@ -7602,7 +7785,10 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
  // does not say. Not hw.perflevel0: on the chips with three core levels that is only the Super cores (2 on an M6, 5 on an M5 Pro), which gave the tool 1 and 4 workers
  // (docs/reference/shaders.md, A prebuild pool sized from the Super cores). The prepare step keeps the active cores (no measurement on an iPhone, where this count is unread), the background pools a share of level 0
  static int compile_tasks(void) {
@@ -1479,32 +1880,32 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (n >= 2) return (int)n;
      int c = 0; size_t sz = sizeof c; if (sysctlbyname("hw.activecpu", &c, &sz, NULL, 0) || c < 2) c = 2;
      return c;
-@@ -8082,13 +8226,13 @@ static id<MTLTexture> dummy_tex(int dtt, int dpf) {
+@@ -8082,13 +8268,13 @@ static id<MTLTexture> dummy_tex(int dtt, int dpf) {
          if (dpf == NVN_DPF_DEPTH) { rp.depthAttachment.texture = t; rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.clearDepth = 0; rp.depthAttachment.storeAction = MTLStoreActionStore; }
          else { rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0); rp.colorAttachments[0].storeAction = MTLStoreActionStore; }
          id<MTLCommandBuffer> cb = [g_q commandBuffer]; [[cb renderCommandEncoderWithDescriptor:rp] endEncoding]; [cb commit]; [cb waitUntilCompleted];
 -        cache[dtt % DMY_NT][dpf & 3] = t; g_dummy_tex_rid[dtt % DMY_NT][dpf & 3] = t.gpuResourceID._impl; res_add(t);
-+        cache[dtt % DMY_NT][dpf & 3] = t; g_dummy_tex_rid[dtt % DMY_NT][dpf & 3] = mtl_resource_id(t)._impl; res_add(t);
++        cache[dtt % DMY_NT][dpf & 3] = t; res_add(t); g_dummy_tex_rid[dtt % DMY_NT][dpf & 3] = mtl_resource_id(t)._impl;
          return t;
      }
      t = [g_dev newTextureWithDescriptor:d];   // Shared storage is all zeros when newly created
      if (pf != MTLPixelFormatDepth32Float) { uint8_t z[64] = {0}; NSUInteger faces = tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1;
          for (NSUInteger f = 0; f < faces; f++) [t replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1) mipmapLevel:0 slice:f withBytes:z bytesPerRow:16 bytesPerImage:16]; }
 -    cache[dtt % DMY_NT][dpf & 3] = t; g_dummy_tex_rid[dtt % DMY_NT][dpf & 3] = t.gpuResourceID._impl; res_add(t);
-+    cache[dtt % DMY_NT][dpf & 3] = t; g_dummy_tex_rid[dtt % DMY_NT][dpf & 3] = mtl_resource_id(t)._impl; res_add(t);
++    cache[dtt % DMY_NT][dpf & 3] = t; res_add(t); g_dummy_tex_rid[dtt % DMY_NT][dpf & 3] = mtl_resource_id(t)._impl;
      return t;
  }
  // Write sink for unbound image slots: kept separate from the dummy textures that read 0 (writes must not pollute them); one is shared per same type and same pixel class
-@@ -8098,7 +8242,7 @@ static id<MTLTexture> dummy_img(int dtt, int dpf) {
+@@ -8098,7 +8284,7 @@ static id<MTLTexture> dummy_img(int dtt, int dpf) {
      MTLTextureDescriptor *d = [MTLTextureDescriptor new];
      d.textureType = (MTLTextureType)dtt; d.pixelFormat = dpf == NVN_DPF_UINT ? MTLPixelFormatRGBA32Uint : dpf == NVN_DPF_SINT ? MTLPixelFormatRGBA32Sint : MTLPixelFormatRGBA16Float;
      d.width = d.height = d.depth = 1; d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 -    t = [g_dev newTextureWithDescriptor:d]; cache[dtt & 7][dpf & 3] = t; g_dummy_img_rid[dtt & 7][dpf & 3] = t.gpuResourceID._impl; res_add(t); return t;
-+    t = [g_dev newTextureWithDescriptor:d]; cache[dtt & 7][dpf & 3] = t; g_dummy_img_rid[dtt & 7][dpf & 3] = mtl_resource_id(t)._impl; res_add(t); return t;
++    t = [g_dev newTextureWithDescriptor:d]; cache[dtt & 7][dpf & 3] = t; res_add(t); g_dummy_img_rid[dtt & 7][dpf & 3] = mtl_resource_id(t)._impl; return t;
  }
  static id<MTLBuffer> dummy_buf(void);
  static id<MTLTexture> dummy_tbuf(int dpf) {   // Unbound typed buffer: all zeros (pixel class matches the shader's texture_buffer<T>)
-@@ -8108,7 +8252,7 @@ static id<MTLTexture> dummy_tbuf(int dpf) {   // Unbound typed buffer: all zeros
+@@ -8108,7 +8294,7 @@ static id<MTLTexture> dummy_tbuf(int dpf) {   // Unbound typed buffer: all zeros
      id<MTLBuffer> b = dummy_buf();
      MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:pf width:b.length / 16 resourceOptions:b.resourceOptions usage:MTLTextureUsageShaderRead];
      t = [b newTextureWithDescriptor:d offset:0 bytesPerRow:b.length];
@@ -1513,7 +1914,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  }
  // A buffer texture below Metal's 16-byte view alignment (tex_mtl, target BUFFER) reads from the 16-byte boundary below its offset, so a shader reads it through a copy of its bytes at an
  // aligned offset of a shared staging block, made at its first binding in each submission. FINAL FANTASY RESONANCE's particle vertex factories read their CPU-written particle data from
-@@ -8140,14 +8284,14 @@ static id<MTLTexture> tbuf_shadow(id<MTLTexture> t, uint64_t *rid) {
+@@ -8140,14 +8326,14 @@ static id<MTLTexture> tbuf_shadow(id<MTLTexture> t, uint64_t *rid) {
      if (!c) { RED_ONCE(118, "cannot copy a buffer texture below the 16-byte alignment (%lu elements, format %lu)", (unsigned long)t.width, (unsigned long)t.pixelFormat); return t; }
      g_tbs_off += need; [g_tbs_views addObject:c];
      if (!g_tbs_copies++) MLOG("buffer texture at pool offset %#lx (not 16-byte aligned) read through an aligned copy: %lu elements, format %lu, %zu bytes (first case)", (unsigned long)off, (unsigned long)t.width, (unsigned long)t.pixelFormat, n);
@@ -1530,7 +1931,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  // The pools a handle traced to no slot reads (nvn_refl.h TEXP / SAMPP, dmsh_build.py pool_arrays): Mario Party Superstars' characters take their light textures' handles from a storage
  // buffer. One buffer per element type and pool base: the bound n (DMSH_POOL_HEAD bytes), then the resource ID of each ID of the pool bound at the draw (base = S.tex_base / S.samp_base,
  // as ubo_tex_id adds), the dummy where an ID holds nothing or a texture of another type, and the dummy at n for IDs past the table. Patched or rebuilt when a registration or a texture's
-@@ -8995,7 +9139,7 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
+@@ -8995,7 +9181,7 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
                  if (real) { id<MTLTexture> base = t; while (base.parentTexture) base = base.parentTexture;
                      RED_ONCE(93, "image atomics on a texture Metal cannot run them on (shader %s stage %d slot %d texture ID %d: Metal format %lu of base format %lu, type %lu for %u, %s): they go to a write sink",
                               sh->key, nvn_stage, reg, tid, (unsigned long)t.pixelFormat, (unsigned long)base.pixelFormat, (unsigned long)t.textureType, b->dtt, base.usage & MTLTextureUsageShaderWrite ? "shader-writable" : "not shader-writable"); }
@@ -1539,7 +1940,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
              } else if (b->atom && !(sh->logged & 2)) { sh->logged |= 2; static int nlog; const tex_t *tt = tid < g_ntreg && g_treg[tid].ok ? &g_treg[tid].t : NULL;
                  if (tt && nlog++ < 8) MLOG("shader %s (stage %d): image atomics on image slot %d, texture ID %d (target %d, %s, %llu bytes)", sh->key, nvn_stage, reg, tid, (int)tt->d.target,
                                             tt->d.target == NVN_TEXTURE_TARGET_BUFFER || (tt->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) ? "linear" : "block-linear", (unsigned long long)tt->L.size); }
-@@ -10794,7 +10938,7 @@ void ms_after(void) {
+@@ -10794,7 +10980,7 @@ void ms_after(void) {
          ms_ent *e = &s->e[s->n++]; e->pass_idx = g_stat_pass - g_ms_first; e->ser = g_ms_aser[i]; e->att = i; e->pdist = pdist; e->fmt = (int)pf; e->w = w; e->h = h; e->off = s->used; s->used += need;
          if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
          id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin(NULL); [ce setArgumentTable:at];
@@ -1548,7 +1949,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
          enc_c_pso(ce, ps); enc_c_dispatch(ce, MTLSizeMake(tw, th, 1), MTLSizeMake(16, 16, 1)); enc_c_end(ce);
          args_dirty_all(); s->fence = g_fence + 1;
          if (v != t) defer_obj_unref(v);
-@@ -10996,7 +11140,7 @@ static void fb_prepare(NvProg *pr) {
+@@ -10996,7 +11182,7 @@ static void fb_prepare(NvProg *pr) {
                  id<MTLTexture> use = [base newTextureViewWithPixelFormat:t.pixelFormat textureType:t.textureType levels:NSMakeRange(tl + (NSUInteger)pin, 1) slices:NSMakeRange(ts, tn) swizzle:t.swizzle];
                  if (!use) { RED_ONCE(143, "same-pass feedback sampling: cannot make the view of level %lu that the sampler pins (format %lu); left as is", (unsigned long)(tl + (NSUInteger)pin), (unsigned long)t.pixelFormat); continue; }
                  if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
@@ -1557,7 +1958,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
                  static int once; if (!once++) MLOG("same-pass feedback sampling: shader %s renders level %d of a view of levels %lu+%lu; its sampler pins level %lu, which it samples alone", fs->key, lv, (unsigned long)tl, (unsigned long)t.mipmapLevelCount, (unsigned long)(tl + (NSUInteger)pin));
                  continue;
              }
-@@ -11004,7 +11148,7 @@ static void fb_prepare(NvProg *pr) {
+@@ -11004,7 +11190,7 @@ static void fb_prepare(NvProg *pr) {
                  id<MTLTexture> use = [base newTextureViewWithPixelFormat:t.pixelFormat textureType:t.textureType levels:NSMakeRange(tl, (NSUInteger)lv - tl) slices:NSMakeRange(ts, tn) swizzle:t.swizzle];
                  if (!use) { RED_ONCE(82, "same-pass feedback sampling: cannot make the view of levels %lu+%d below the attachment (format %lu); left as is", (unsigned long)tl, lv - (int)tl, (unsigned long)t.pixelFormat); continue; }
                  if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
@@ -1566,7 +1967,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
                  static int once; if (!once++) MLOG("same-pass feedback sampling: shader %s renders level %d of a view of levels %lu+%lu; it samples a view of the levels below (mip-chain pass)", fs->key, lv, (unsigned long)tl, (unsigned long)t.mipmapLevelCount);
                  continue;
              }
-@@ -11027,7 +11171,7 @@ static void fb_prepare(NvProg *pr) {
+@@ -11027,7 +11213,7 @@ static void fb_prepare(NvProg *pr) {
              id<MTLTexture> use = same ? snap : [snap newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:sw];
              if (!use) { RED_ONCE(81, "same-pass feedback sampling: cannot create the snapshot view (format %lu); left as is", (unsigned long)t.pixelFormat); continue; }
              if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
@@ -1575,7 +1976,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
              if (!fresh) { g_fb_reuse++; PD("N %llu same-pass feedback sampling: attachment %d ser=%llu level %d layer %d: this draw samples the snapshot taken since the last barrier", g_stat_pass + !g_enc, k, (unsigned long long)ser, lv, sl); continue; }
              g_fb_count++;
              if (g_fb_count == 1 || g_fb_count == 10 || g_fb_count == 1000 || g_fb_count % 100000 == 0)
-@@ -11237,6 +11381,9 @@ static void mdi_wait(void) {
+@@ -11237,6 +11423,9 @@ static void mdi_wait(void) {
      if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
      up_flush(); res_commit();
      [g_cb endCommandBuffer];
@@ -1585,7 +1986,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      rec_commit(g_cb, nil);
      if (!g_mdi_ev) g_mdi_ev = [g_dev newSharedEvent];
      rec_signal(g_mdi_ev, ++g_mdi_v); rec_drain();
-@@ -11245,6 +11392,9 @@ static void mdi_wait(void) {
+@@ -11245,6 +11434,9 @@ static void mdi_wait(void) {
      else drw_drained();
      g_cb = rec_cb_new();
      [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];
@@ -1595,7 +1996,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (!g_mdi_waits++) MLOG("indirect-count multi-draw: first wait for the GPU-written count at frame %llu pass %llu", (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass);
  }
  static uint32_t mdi_count(uint64_t cnt) {
-@@ -11618,6 +11768,34 @@ static void draw_multi(const p_multi_draw *m) {
+@@ -11618,6 +11810,34 @@ static void draw_multi(const p_multi_draw *m) {
  }
  static void draw_(const p_draw *dw, const p_draw_idx *di);
  static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (dw && dw->prim == DM_PRIM_MESH_TASKS) mesh_tasks_draw(dw); else draw_(dw, di); cp_end(5, start); }
@@ -1630,7 +2031,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  static void draw_(const p_draw *dw, const p_draw_idx *di) {
      g_draw_binst = (uint32_t)(dw ? dw->base_instance : di ? di->base_instance : 0);   // c0 + 0x644 of the stages that read the driver segment (encode_args)
      if (passdump()) { NvProg *p = g_geo_program ? g_geo_program : S.prog ? prog_get(S.prog) : nil;
-@@ -11761,6 +11939,16 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+@@ -11761,6 +11981,16 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
      if (g_pso_lmap) { g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz); g_pso_dirty = 1; }   // The next draw fetches again according to its own situation
      __unsafe_unretained id<MTLRenderPipelineState> ps = cur_ps;
      if (!ps) { PD("Z %llu draw skipped: no render pipeline (vertex %s fragment %s)", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); return; }
@@ -1647,7 +2048,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
      if (g_sm_pass && g_sm_applied != g_sm_cur) {   // the layer this draw goes to (see g_sm_plan)
          MTLVertexAmplificationViewMapping vm = {0, (uint32_t)(g_sm_cur - g_sm_lo)}; [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm]; g_sm_applied = g_sm_cur; }
-@@ -11902,7 +12090,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+@@ -11902,7 +12132,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
      if (g_mtk.on) { mtk_encode(en); return; }
      if (g_geo_mesh.on) { geo_mesh_encode(en); return; }
      if (g_geo_program) {
@@ -1656,7 +2057,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
          else enc_r_draw_indexed_indirect(en, mp, MTLIndexTypeUInt32, g_geo_indices, g_geo_index_bytes, g_geo_args);
          return;
      }
-@@ -11919,13 +12107,13 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+@@ -11919,13 +12149,13 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
              enc_r_draw_indexed_indirect(en, mp, ty, ig, il, mdx ? mdx : ((__bridge id<MTLBuffer>)ab).gpuAddress + ao); if (mdx) mdx_chain(di->mdi_cnt, di->mdi_i, mp, ty, ig, il); }
      } else if (dw && prim == 7) {   // Quads: shared indices 0,1,2,0,2,3
          quad_ib_make();
@@ -1674,7 +2075,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      } else {
          if (prim == 6 || prim == 7) {
                                          // indexed triangle fans / quads (13 Sentinels): at replay the indices are read from guest memory and expanded into a 32-bit triangle list in this frame's arena (as for 8-bit indices)
-@@ -11941,7 +12129,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+@@ -11941,7 +12171,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
              // With primitive restart on, the restart index (compared before the base vertex is added) ends a fan or quad and the next one starts after it: they were joined across it,
              // and the extra triangles cleared parts of Luigi's Mansion 3's cached shadow depth (straight light edges on the garage floor, PR #110). At most nt triangles come out
              uint32_t count = nvn_expand_primitive(d, src, (uint32_t)di->count, (unsigned)isz, (unsigned)prim, S.restart.on, S.restart.index);
@@ -1683,7 +2084,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
              if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)di->count); g_rt_range_pending = 0; }
              return;
          }
-@@ -11951,7 +12139,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+@@ -11951,7 +12181,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
              if (prim == 3 || prim == 5 || prim == 11 || prim == 13) { static int once; if (!once++) MLOG("8-bit indices in a strip (primitive %d, first case pass %llu): a primitive restart index 0xff stays 0x00ff when widened, which Metal does not restart on", prim, g_stat_pass); }
              const wide_ent *w = wide_wanted(di) ? wide_find(di) : NULL;
              if (w && w->gpu) {   // written earlier in this submission: widened on the GPU before this pass (wide_run)
@@ -1692,7 +2093,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
                  if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)di->count); g_rt_range_pending = 0; }
                  return;
              }
-@@ -11961,18 +12149,19 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+@@ -11961,18 +12191,19 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
              id<MTLBuffer> ab; size_t off = arena_alloc(((size_t)di->count * 2 + 15) & ~(size_t)15, &ab);
              uint16_t *d = (uint16_t *)((uint8_t *)ab.contents + off); src += mo;
              for (int32_t i = 0; i < di->count; i++) d[i] = src[i];
@@ -1715,7 +2116,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  static nvn_hmap g_cps = {.klen = sizeof(void *)};
  static void warm_claim(void) {
      if (!atomic_exchange_explicit(&g_warm_ready, 0, memory_order_acq_rel)) return;
-@@ -12042,6 +12231,15 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
+@@ -12042,6 +12273,15 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
      args_dirty_all();
      return e;
  }
@@ -1731,7 +2132,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  static void dispatch(const p_dispatch *dp) {
      zskip_clear();
      g_wr_epoch++; g_mdx_epoch++;
-@@ -12076,7 +12274,7 @@ static void dispatch(const p_dispatch *dp) {
+@@ -12076,7 +12316,7 @@ static void dispatch(const p_dispatch *dp) {
          id<MTLComputeCommandEncoder> ce = pg_compute();
          enc_c_pso(ce, ps);
          enc_c_args(ce, ((__bridge id<MTLBuffer>)ub).gpuAddress + uo, 0); enc_c_args(ce, ((__bridge id<MTLBuffer>)sb).gpuAddress + so, 1); enc_c_args(ce, ((__bridge id<MTLBuffer>)db).gpuAddress + dof, 2);   // Built-in compute kernel: cold path, take the addresses directly
@@ -1740,7 +2141,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
          enc_c_end(ce);
          return;
      }
-@@ -12105,8 +12303,8 @@ static void dispatch(const p_dispatch *dp) {
+@@ -12105,8 +12345,8 @@ static void dispatch(const p_dispatch *dp) {
          if (g_c0_dim_buf) { [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)ib sourceOffset:io toBuffer:g_c0_dim_buf destinationOffset:g_c0_dim_off size:12];
              if (dm_sdk_ounce()) [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)ib sourceOffset:io toBuffer:g_c0_dim_buf destinationOffset:g_c0_dim_off - DMSH_C0_DISPATCH + DMSH_C0_DISPATCH_NVN2 size:12];
              [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()]; }
@@ -1751,7 +2152,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (own) enc_c_end(ce);
  }
  // GPU: texture -> buffer (row stride taken from SetCopyRowStride, layer stride from SetCopyImageStride, 0 = tightly packed)
-@@ -12436,7 +12634,7 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
+@@ -12436,7 +12676,7 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
          ser_gate(); id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
          if (depth) [en setDepthStencilState:scopy ? dss_s : dss];
          [en setArgumentTable:at atStages:MTLRenderStageFragment];
@@ -1760,7 +2161,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
          [en setViewport:(MTLViewport){dr->xoffset, dr->yoffset, dr->width, dr->height, 0, 1}];
          [en setScissorRect:(MTLScissorRect){(NSUInteger)dr->xoffset, (NSUInteger)dr->yoffset, (NSUInteger)dr->width, (NSUInteger)dr->height}];
          [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
-@@ -12501,7 +12699,7 @@ static void draw_tex(const p_draw_tex *c) {
+@@ -12501,7 +12741,7 @@ static void draw_tex(const p_draw_tex *c) {
          a.texture = d; a.level = lv; a.slice = sl; a.loadAction = MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
          ser_gate(); id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
          [en setArgumentTable:at atStages:MTLRenderStageFragment];
@@ -1769,7 +2170,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
          [en setViewport:(MTLViewport){0, 0, tw, th, 0, 1}];
          [en setScissorRect:(MTLScissorRect){sx, sy, ex - sx, ey - sy}];
          [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
-@@ -12643,14 +12841,20 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
+@@ -12643,14 +12883,20 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
      if (!memcmp(e->key, key, sizeof key)) return e->sc ? e : NULL;
      memcpy(e->key, key, sizeof key); e->sc = nil; e->fresh = 1;
      NSError *err = nil;
@@ -1790,7 +2191,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat,
                       (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height);
      else MLOG("DLSS: MetalFX temporal scaler %lux%lu → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu", (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height,
-@@ -12693,18 +12897,20 @@ static void dlss_eval(const p_dlss *c) {
+@@ -12693,18 +12939,20 @@ static void dlss_eval(const p_dlss *c) {
      rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
          sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = out; sc.exposureTexture = expo;
          sc.inputContentWidth = iw; sc.inputContentHeight = ih;
@@ -1812,7 +2213,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      });
      if (c->tex[DLSS_BIAS]) { static int once; if (!once++) MLOG("[RED] DLSS: the game's bias mask (a reactive mask for MetalFX) is not passed on"); }
  }
-@@ -12813,6 +13019,9 @@ static void sub_cut(void) {
+@@ -12813,6 +13061,9 @@ static void sub_cut(void) {
      if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
      up_flush();
      uint64_t f = atomic_load(&g_cur_frame); gpu_tag_begin(f);
@@ -1822,7 +2223,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      uint32_t k = g_seg++; seg_clk *sc = NULL;   // reports encoded so far keep this segment's GPU times (seg_ts)
      if (seg_ts()) { if (!g_sclk) { g_sclk = calloc(1, sizeof *g_sclk); atomic_store(&g_sclk->refs, 1); } sc = g_sclk; atomic_fetch_add(&sc->refs, 1); }
      cbs_list *cbs = cbs_take(); uint64_t cbs_fence = g_fence + 1;
-@@ -12832,6 +13041,9 @@ static void sub_cut(void) {
+@@ -12832,6 +13083,9 @@ static void sub_cut(void) {
      if (rec_on()) rec_publish();   // the segment reaches the encode thread now, not when its block of records fills
      g_cb = rec_cb_new();
      [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];   // one allocator encodes several command buffers in sequence; it is reset only once its fence (the last segment) has passed, when a later submission starts
@@ -1832,7 +2233,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      g_cut_draw0 = g_stat_draw;
      if (!g_cuts++) MLOG("segmented submission: first segment submitted at frame %llu pass %llu", (unsigned long long)f, (unsigned long long)g_stat_pass);
  }
-@@ -13606,7 +13818,7 @@ static int fx_mode(void) {
+@@ -13606,7 +13860,7 @@ static int fx_mode(void) {
      if (e && (!strcmp(e, "metalfx") || !strcmp(e, "1"))) v = 1;
      else if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) v = 0;
      else if (e && *e) MLOG("[RED] DM_PRESENT_UPSCALE=%s: metalfx or off; keeping %s", e, v ? "metalfx" : "off");
@@ -1841,7 +2242,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
      return g_fx_mode = v;
  }
-@@ -13627,11 +13839,13 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
+@@ -13627,11 +13881,13 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
          if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
          res_remove(fx->in); res_remove(fx->out); fx->sc = nil; fx->in = fx->out = nil;
          uint64_t t0 = now_ns(); NSError *e = nil;
@@ -1856,7 +2257,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
          fx->made_at = g_present_n; fx->made++;
          if (!sc) { memcpy(fx->refused, key, sizeof key);
              MLOG("present upscaling: MetalFX makes no spatial scaler for %lux%lu format %lu → %lux%lu format %lu%s; this size is scaled bilinearly", (unsigned long)cw, (unsigned long)ch, (unsigned long)raw.pixelFormat,
-@@ -13655,7 +13869,7 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
+@@ -13655,7 +13911,7 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
      [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the scaler's encoders come after the copy
      [ce endEncoding];
      fx->sc.colorTexture = fx->in; fx->sc.inputContentWidth = cw; fx->sc.inputContentHeight = ch; fx->sc.outputTexture = fx->out;
@@ -1865,7 +2266,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      return fx->out;
  }
  // ---------- A game's own upscaler drawn by MetalFX (DM_UPSCALER) ----------
-@@ -13679,7 +13893,7 @@ static int up_mfx_on(void) {
+@@ -13679,7 +13935,7 @@ static int up_mfx_on(void) {
      if (v >= 0) return v;
      const char *e = getenv("DM_UPSCALER"); v = e && !strcmp(e, "metalfx");
      if (e && *e && strcmp(e, "metalfx") && strcmp(e, "game")) MLOG("[RED] DM_UPSCALER=%s: metalfx or game; keeping the game's", e);
@@ -1874,8 +2275,15 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (v) MLOG("upscaler (DM_UPSCALER): metalfx, the game's upscaler shaders (%d, from the shader map) are drawn by MetalFX's spatial scaler", DM_GAME_UPSCALER_N);
      return v;
  }
-@@ -13729,12 +13943,14 @@ static up_mfx_scaler *up_mfx_scaler_for(NSUInteger iw, NSUInteger ih, NSUInteger
+@@ -13726,15 +13982,21 @@ static up_mfx_scaler *up_mfx_scaler_for(NSUInteger iw, NSUInteger ih, NSUInteger
+     for (int i = 0; i < UP_MFX_SCALERS; i++) if (!memcmp(g_up_mfx[i].key, key, sizeof key)) return g_up_mfx[i].refused ? NULL : &g_up_mfx[i];
+     up_mfx_scaler *e = &g_up_mfx[g_up_mfx_next++ % UP_MFX_SCALERS];   // dynamic resolution moves the input: a few sizes stay made
+     if (e->read && e->read != e->out) defer_obj_unref(e->read);
++#if DM_METAL3
++    defer_obj_release(e->in); defer_obj_release(e->out); // still referenced by the recorded scale
++#else
      if (e->in) { res_remove(e->in); defer_obj_release(e->in); } if (e->out) { res_remove(e->out); defer_obj_release(e->out); }   // a recorded scale still holds them
++#endif
      *e = (up_mfx_scaler){.key = {iw, ih, ow, oh, (NSUInteger)srgb}, .refused = 1};
      NSError *err = nil; uint64_t t0 = now_ns();
 +#if !DM_METAL3
@@ -1890,7 +2298,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      id<MTLTexture> in = nil, out = nil, read = nil;
      if (sc) {
          MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:iw height:ih mipmapped:NO];
-@@ -13798,7 +14014,7 @@ static int up_mfx_encode(NvShader *cs) {
+@@ -13798,7 +14060,7 @@ static int up_mfx_encode(NvShader *cs) {
      NSUInteger cw = (NSUInteger)ir.width, ch = (NSUInteger)ir.height;
      rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // the real command buffer, on the encoding thread when it runs (iOS's default)
          sc.colorTexture = color; sc.outputTexture = result; sc.inputContentWidth = cw; sc.inputContentHeight = ch;
@@ -1899,7 +2307,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      });
      g_last_end_relaxed = 0;   // the next pass waits for the scaler whole (enc_r_begin_pass)
      if (!direct && !copy_t2t_draw(e->read, out, 0, 0, 0, 0, &at0o, &orr, 0, 0)) {
-@@ -13829,14 +14045,17 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+@@ -13829,14 +14091,17 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
      if (!en) { MLOG("[RED] failed to create the M4 present render encoder"); return 0; }
      [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
      [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
@@ -1919,7 +2327,27 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
      m4_end(en);
      return up ? PRESENT_METALFX : PRESENT_STANDARD;
-@@ -13941,7 +14160,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -13849,6 +14114,9 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
+     if (!al || !cb || !uvb) { MLOG("[RED] offscreen present: no command allocator or buffer"); return 0; }
+     id<MTLTexture> raw = present_raw_src(src);
+     fx_state fx = {0};
++#if DM_METAL3
++    NX3ResidencyPin *sourcePin = nx3_pin_until_callback(raw);
++#endif
+     res_add(out); res_add(uvb); res_commit();
+     [cb beginCommandBufferWithAllocator:al];
+     int kind = present_encode_m4(cb, raw, out, crop, uvb, &fx);
+@@ -13856,6 +14124,9 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
+     if (!kind) { res_remove(out); res_remove(uvb); res_remove(fx.in); res_remove(fx.out); return 0; }
+     MTL4CommitOptions *options = [MTL4CommitOptions new];
+     [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
++#if DM_METAL3
++        (void)sourcePin;
++#endif
+         (void)al; (void)cb; (void)raw; (void)fx.sc;   // keep the Metal 4 commands, source view and scaler alive too
+         res_remove(out); res_remove(uvb); res_remove(fx.in); res_remove(fx.out);
+         if (f.error) MLOG("[RED] offscreen present: %s", f.error.description.UTF8String);
+@@ -13941,7 +14212,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
  
      CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
      if (!layer) return 0;
@@ -1932,7 +2360,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  #if TARGET_OS_OSX
      if (!layer.displaySyncEnabled) layer.displaySyncEnabled = YES;   // Windowed mode follows the display's vsync to prevent tearing
  #endif
-@@ -13973,7 +14197,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -13973,7 +14249,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
      }];
      id<MTL4CommandBuffer> buffers[] = {cb};
      pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
@@ -1942,7 +2370,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
      if (target_ts > 0) {
          static double leads[300], e2e[300];   // e2e: game enqueue -> system-scheduled present (including the time waiting in the queue for the display-link callback), the full span of input latency that our side can read
          static uint64_t lead_n;
-@@ -13989,8 +14215,15 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -13989,8 +14267,15 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
                   (unsigned long long)g_link_dropped, a[149], a[0], b[149], b[0], b[299]);
          }
      }
@@ -1958,7 +2386,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  #if TARGET_OS_SIMULATOR   // The iOS simulator SDK has no presentation-time callback and no minimum display duration (used only for picture acceptance, display-link ticks are not counted)
      (void)period; [dr present];
  #else
-@@ -14002,6 +14235,11 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -14002,6 +14287,11 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
      // Each frame is displayed for at least one present period: when the GPU completion time jitters around a 120 Hz refresh boundary, the paired "25 ms + 8.33 ms" stutter no longer appears
      if (target_ts > 0) [dr present];
      else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
@@ -1970,12 +2398,86 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c
  #endif
      (void)frame;
      return 1;
+@@ -14299,7 +14589,12 @@ static uint64_t snap_take(const tex_t *t) {
+     if (busy || (ev && g_snap_ev.signaledValue < ev)) return 0;
+     // The texture this slot held before it was last replaced: every present that read it had been committed when the replacing copy was (the busy check then), and the queue
+     // signals g_snap_ev only after all work committed before the signal, so those presents have run and it can leave the residency set
+-    if (g_snap[k].old) { [g_snap_res removeAllocation:g_snap[k].old]; [g_snap_res commit]; g_snap[k].old = nil; }
++    if (g_snap[k].old) {
++#if DM_METAL3
++        if (g_res) { res_remove(g_snap[k].old); res_commit(); }
++#endif
++        [g_snap_res removeAllocation:g_snap[k].old]; [g_snap_res commit]; g_snap[k].old = nil;
++    }
+     id<MTLTexture> src = tex_mtl(t); if (!src) return 0;
+     // The copy reads the source before present_now runs, so it needs the same commit as present_now: a window texture presented before any submission has used it was made just
+     // now and is outside the committed residency set. DRAGON QUEST XI S presents three times before its first submission; on an A17 Pro the copy faulted silently (its command buffer
+@@ -14307,9 +14602,15 @@ static uint64_t snap_take(const tex_t *t) {
+     res_commit();
+     if (!g_snap_ev) {
+         g_snap_ev = [g_dev newSharedEvent];
+-        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new]; rd.initialCapacity = SNAP_MAX; NSError *e = nil;
+-        g_snap_res = [g_dev newResidencySetWithDescriptor:rd error:&e]; if (!g_snap_res) MDIE("present snapshots: no residency set: %s", e.localizedDescription.UTF8String);
+-        [g_q4 addResidencySet:g_snap_res];
++#if DM_METAL3
++        if (!g_res)
++#endif
++        {
++            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new]; rd.initialCapacity = SNAP_MAX; NSError *e = nil;
++            g_snap_res = [g_dev newResidencySetWithDescriptor:rd error:&e];
++            if (!g_snap_res) MDIE("present snapshots: no residency set: %s", e.localizedDescription.UTF8String);
++            [g_q4 addResidencySet:g_snap_res];
++        }
+         for (int i = 0; i < g_snap_n; i++) {
+             g_snap_alloc[i] = [g_dev newCommandAllocator]; g_snap_cb[i] = [g_dev newCommandBuffer];
+             if (!g_snap_alloc[i] || !g_snap_cb[i]) MDIE("present snapshots: no command allocator / buffer");
+@@ -14323,6 +14624,9 @@ static uint64_t snap_take(const tex_t *t) {
+         // and a texture removed here was sampled outside the residency set by a display command buffer still queued
+         g_snap[k].old = dst;
+         dst = [g_dev newTextureWithDescriptor:d]; if (!dst) { RED_ONCE(112, "present snapshots: no texture"); return 0; }
++#if DM_METAL3
++        if (g_res) { res_add(dst); res_commit(); }
++#endif
+         [g_snap_res addAllocation:dst]; [g_snap_res commit];
+         if (!g_snap[k].serial) { static _Atomic uint64_t n; g_snap[k].serial = (1ull << 61) + atomic_fetch_add(&n, 1) + 1; }
+         serial_put(g_snap[k].serial, dst); g_snap[k].tex = dst;
+diff --git a/dm/gfx/nvn/nvn_rec.h b/dm/gfx/nvn/nvn_rec.h
+index 30aaf2a5a058da31638d68e350f217f82ea3b6f0..3f4f81bf1efbf697bff7719bd87ee6948e2a1c93 100644
+--- a/dm/gfx/nvn/nvn_rec.h
++++ b/dm/gfx/nvn/nvn_rec.h
+@@ -110,7 +110,11 @@ static void rec_exec(const rec_t *r) {
+     const uint64_t *a = r->a; id e = g_rx_enc;
+     switch (r->op) {
+     case RO_CB_NEW: g_rx_cb = [g_dev newCommandBuffer]; break;
++#ifdef NX3_CLASSIC_RESIDENCY_FENCE
++    case RO_CB_BEGIN: [(NX3CommandBuffer *)g_rx_cb beginCommandBufferWithAllocator:rec_id(a[0]) fenceTicket:rec_id(a[1])]; break;
++#else
+     case RO_CB_BEGIN: [(id<MTL4CommandBuffer>)g_rx_cb beginCommandBufferWithAllocator:rec_id(a[0])]; break;
++#endif
+     case RO_CB_END: [(id<MTL4CommandBuffer>)g_rx_cb endCommandBuffer]; break;
+     case RO_CB_BLOCK: ((void (^)(id<MTL4CommandBuffer>))rec_id(a[0]))(g_rx_cb); break;
+     case RO_COMMIT: case RO_COMMIT_REAL: {
+@@ -326,7 +330,13 @@ static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable clas
+ @interface DmRecCB : NSObject @end
+ @implementation DmRecCB
+ - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
+-- (void)beginCommandBufferWithAllocator:(id)a { rec_put(RO_CB_BEGIN, 1)->a[0] = rec_obj(a); }
++- (void)beginCommandBufferWithAllocator:(id)a {
++#ifdef NX3_CLASSIC_RESIDENCY_FENCE
++    rec_t *r = rec_put(RO_CB_BEGIN, 2); r->a[0] = rec_obj(a); r->a[1] = rec_obj(nx3_fence_capture());
++#else
++    rec_put(RO_CB_BEGIN, 1)->a[0] = rec_obj(a);
++#endif
++}
+ - (void)endCommandBuffer { rec_put(RO_CB_END, 0); }
+ - (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); return [DmRecEnc new]; }   // copied: the replay may reuse or change the descriptor afterwards
+ - (id)computeCommandEncoder { rec_put(RO_CE_BEGIN, 0); return [DmRecEnc new]; }
 diff --git a/dm/gfx/nvn/tests/t_m3_deferred_profile.m b/dm/gfx/nvn/tests/t_m3_deferred_profile.m
 new file mode 100644
-index 0000000000000000000000000000000000000000..9a7896dd81cd68cd09051d3f6e6a807f2270ef91
+index 0000000000000000000000000000000000000000..0ce2acb5a119a20aa1d4bd27b98de925382bbc1d
 --- /dev/null
 +++ b/dm/gfx/nvn/tests/t_m3_deferred_profile.m
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,218 @@
 +// Exercise the iOS recorder and the Metal 3 host in both encode modes.
 +// The Metal command buffers and counter readings at the boundary are recording sinks.
 +#import <Foundation/Foundation.h>
@@ -1997,7 +2499,7 @@ index 0000000000000000000000000000000000000000..9a7896dd81cd68cd09051d3f6e6a807f
 +    va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
 +    if (!strstr(line, "[m3")) return;
 +    BOOL render = strstr(line, "span_ms=") != NULL;
-+    BOOL compute = strstr(line, "[m3compute]") != NULL;
++    BOOL compute = strstr(line, "[m3compute]") != NULL || strstr(line, "[m3blit]") != NULL;
 +    if (render) assert(strstr(line, "vertex_ms=0.0010 fragment_ms=0.0020 span_ms=0.0040"));
 +    @synchronized(timed) { [timed addObject:[NSString stringWithUTF8String:line]]; }
 +    if (render || compute) dispatch_semaphore_signal(printed);
@@ -2074,6 +2576,13 @@ index 0000000000000000000000000000000000000000..9a7896dd81cd68cd09051d3f6e6a807f
 +    return self;
 +}
 +- (id)computeCommandEncoder { _computeOpens++; return self; }
++- (id)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
++    assert(d.sampleBufferAttachments[0].sampleBuffer);
++    return self;
++}
++- (id)blitCommandEncoder { return self; }
++- (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so toBuffer:(id)dst destinationOffset:(NSUInteger)off size:(NSUInteger)n {}
++
 +- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { _computeCalls++; }
 +- (void)endEncoding {}
 +- (void)addCompletedHandler:(MTLCommandBufferHandler)handler { assert(!self.completion); self.completion = handler; }
@@ -2114,11 +2623,18 @@ index 0000000000000000000000000000000000000000..9a7896dd81cd68cd09051d3f6e6a807f
 +    [g_cb renderCommandEncoderWithDescriptor:pd];
 +    src.sampleBuffer = nil;
 +}
++static void copy_on_existing_segment(void) {
++    id<MTL4ComputeCommandEncoder> encoder = [g_cb computeCommandEncoder];
++    [encoder copyFromBuffer:nil sourceOffset:0 toBuffer:nil destinationOffset:0 size:4];
++    [encoder endEncoding];
++}
 +int main(int argc, char **argv) {
 +    @autoreleasepool {
 +        assert(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
 +        setenv("DM_NVN_ENC_THREAD", argv[1], 1);
 +        setenv("DM_NVN_M3_PASS_FRAME", "7", 1);
++        setenv("DM_NVN_M3_PASS_FRAME2", "9", 1);
++        setenv("DM_METAL3_RESIDENCY_FENCE", "0", 1); // This sink tests hardware counters independent of fences.
 +        TestDevice *dev = [TestDevice new]; dev.supported = YES; dev.buffers = [NSMutableArray new];
 +        NX3Device *wrapper = [NX3Device new]; wrapper.native = (id)dev; wrapper.queue = (id)dev;
 +        g_dev = (id)wrapper; timed = [NSMutableSet new]; printed = dispatch_semaphore_create(0);
@@ -2131,6 +2647,7 @@ index 0000000000000000000000000000000000000000..9a7896dd81cd68cd09051d3f6e6a807f
 +        nx3_profile_guest_shader("fixture-b");
 +        [compute dispatchThreadgroups:MTLSizeMake(3,1,2) threadsPerThreadgroup:MTLSizeMake(4,2,1)];
 +        [compute endEncoding];
++        copy_on_existing_segment();
 +        nx3_profile_tag(7, "main");
 +        start_segment(); render(7, 13); render(8, 14);
 +        rec_drain();
@@ -2144,7 +2661,7 @@ index 0000000000000000000000000000000000000000..9a7896dd81cd68cd09051d3f6e6a807f
 +        assert([one[1] integerValue] == 0 && [two[1] integerValue] == 4 && [three[1] integerValue] == 0);
 +        dev.finished = YES;
 +        b.completion((id)b); a.completion((id)a); // out-of-order host completions
-+        for (int i = 0; i < 4; i++) assert(!dispatch_semaphore_wait(printed, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
++        for (int i = 0; i < 5; i++) assert(!dispatch_semaphore_wait(printed, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
 +        @synchronized(timed) {
 +            for (int pass = 11; pass <= 13; pass++) {
 +                NSString *prefix = [NSString stringWithFormat:@"[m3pass] frame=7 pass=%d ",pass];
@@ -2162,13 +2679,19 @@ index 0000000000000000000000000000000000000000..9a7896dd81cd68cd09051d3f6e6a807f
 +            assert([all containsString:@"segment=1 encoder=1 dispatch=2 issued=1 source=guest key=fixture-b grid_kind=groups grid=3x1x2 local=4x2x1"]);
 +            assert([all containsString:@"[m3compute] frame=7 segment=1 encoder=1 dispatches=2 guest_dispatches=2 timing=valid encoder_ms=0.0010"]);
 +            assert([all containsString:@"[m3cb] frame=7 segment=2 completed=1"]);
++            assert([all containsString:@"[m3blit] frame=7 segment=1 encoder=2 timing=valid encoder_ms=0.0020"]);
 +            assert([all containsString:@"[m3tag] frame=7 segment=1 attributed_frame=7 kind=main"]);
 +            assert([all containsString:@"vs_gpu=2000 ve_gpu=3000 fs_gpu=4000 fe_gpu=6000"]);
 +        }
 +        dev.supported = NO;
-+        start_segment(); render(7, 15); rec_drain();
++        start_segment(); render(9, 15); copy_on_existing_segment(); rec_drain();
 +        TestBuffer *last = dev.buffers.lastObject;
 +        assert(dev.buffers.count == 3 && last.completion && last.seen.count == 1 && last.seen[0] == NSNull.null);
++        last.completion((id)last);
++        assert(!dispatch_semaphore_wait(printed,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC)));
++        @synchronized(timed) {
++            assert([[timed.allObjects componentsJoinedByString:@"\n"] containsString:@"[m3blit] frame=9 segment=3 encoder=1 timing=unavailable encoder_ms=-1.0000"]);
++        }
 +        printf("PASS deferred=%s: recorded descriptors, segment ownership, stage results, unsupported fallback\n", argv[1]);
 +        return 0;
 +    }
@@ -2340,6 +2863,324 @@ index 0000000000000000000000000000000000000000..1f633145cab42b6267856369a9ab9f11
 +    assert(newPass.uses.count == 3 && writable(newPass, tex) && writable(newPass, attachment) && writable(newPass, external));
 +    puts("PASS: complete groups, render-target/external fallback, RW upgrade, generation invalidation and phase isolation");
 +} return 0; }
+diff --git a/dm/gfx/nvn/tests/t_m3_residency_fence.m b/dm/gfx/nvn/tests/t_m3_residency_fence.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..db1832cfa7a2cbfd256c82bc1f8a69f004005673
+--- /dev/null
++++ b/dm/gfx/nvn/tests/t_m3_residency_fence.m
+@@ -0,0 +1,312 @@
++// Exercise the host and its normal command recorder against a native API sink.
++// The sink records actual fence calls, useResources batches and submitted work.
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <assert.h>
++#include <errno.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#define DM_METAL3 1
++#include "../nvn_metal3_compat.inc"
++#define MDIE(...) do { fprintf(stderr, __VA_ARGS__); abort(); } while (0)
++#define MLOG(...) ((void)0)
++#if defined(__x86_64__)
++#define __builtin_arm_yield() __builtin_ia32_pause()
++#endif
++#define DM_GAME_ENC_THREAD 0
++#define ws_t0() 0
++#define ws_on() 0
++#define ws_put(...) ((void)0)
++static id<MTLDevice> g_dev;
++static id<MTL4CommandQueue> g_q4;
++static pthread_mutex_t g_res_mu = PTHREAD_MUTEX_INITIALIZER;
++#include "../nvn_rec.h"
++
++@interface RFSet : NSObject
++@property(strong) NSMutableSet *members;
++@property(nonatomic) NSUInteger adds, removes;
++@end
++@implementation RFSet
++- (id)init { if ((self = [super init])) _members = [NSMutableSet new]; return self; }
++- (void)addAllocation:(id)x { assert(x && ![self.members containsObject:x]); [self.members addObject:x]; self.adds++; }
++- (void)removeAllocation:(id)x { assert([self.members containsObject:x]); [self.members removeObject:x]; self.removes++; }
++@end
++static id<MTLResidencySet> g_res;
++static NSHashTable *g_res_objects;
++static void res_stage_add_locked(id<MTLAllocation> r, int line) {
++    assert(line > 0);
++    if (![g_res_objects containsObject:r]) { [g_res addAllocation:r]; [g_res_objects addObject:r]; }
++}
++static void res_stage_remove_locked(id<MTLAllocation> r) {
++    [g_res removeAllocation:r]; [g_res_objects removeObject:r];
++}
++#include "../nvn_metal3_residency.inc"
++
++static NSMutableArray<NSString *> *calls;
++static id expectedFence, registered, secondResource;
++static NSUInteger fullBatches, fullObjects;
++static BOOL holdNextCompletion;
++static _Atomic bool gpuPending;
++
++@interface RFResource : NSObject
++@property(nonatomic) Protocol *role;
++@property(strong) id parentTexture, buffer, heap;
++@property(nonatomic) uint64_t gpuAddress;
++@property(nonatomic) NSUInteger length;
++@end
++@implementation RFResource
++- (BOOL)conformsToProtocol:(Protocol *)p {
++    if (self.role && protocol_isEqual(p, self.role)) return YES;
++    if (protocol_isEqual(p, @protocol(MTLResource))) {
++        return protocol_isEqual(self.role, @protocol(MTLTexture)) ||
++               protocol_isEqual(self.role, @protocol(MTLBuffer)) || protocol_isEqual(self.role, @protocol(MTLResource));
++    }
++    return [super conformsToProtocol:p];
++}
++@end
++static RFResource *resource(Protocol *role) {
++    RFResource *r = [RFResource new]; r.role = role; return r;
++}
++
++@interface RFEncoder : NSObject
++@property(copy) NSString *kind;
++@end
++@implementation RFEncoder
++- (void)note:(NSString *)s { [calls addObject:[NSString stringWithFormat:@"%@.%@", self.kind, s]]; }
++- (void)waitForFence:(id)f beforeStages:(MTLRenderStages)st {
++    assert([self.kind isEqualToString:@"r"] && f && f == expectedFence && st == MTLRenderStageVertex); [self note:@"wait"];
++}
++- (void)updateFence:(id)f afterStages:(MTLRenderStages)st {
++    assert([self.kind isEqualToString:@"r"] && f && f == expectedFence && st == (MTLRenderStageVertex | MTLRenderStageFragment)); [self note:@"update"];
++}
++- (void)waitForFence:(id)f { assert(![self.kind isEqualToString:@"r"] && f && f == expectedFence); [self note:@"wait"]; }
++- (void)updateFence:(id)f { assert(![self.kind isEqualToString:@"r"] && f && f == expectedFence); [self note:@"update"]; }
++- (void)useResources:(const id<MTLResource>[])rs count:(NSUInteger)n usage:(MTLResourceUsage)usage {
++    assert(n == 2 && ((rs[0] == registered && rs[1] == secondResource) ||
++                      (rs[1] == registered && rs[0] == secondResource)));
++    assert(usage == (MTLResourceUsageRead | MTLResourceUsageWrite));
++    fullBatches++; fullObjects += n; [self note:@"declare"];
++}
++- (void)useResources:(const id<MTLResource>[])rs count:(NSUInteger)n usage:(MTLResourceUsage)usage stages:(MTLRenderStages)st {
++    assert(st == (MTLRenderStageVertex | MTLRenderStageFragment)); [self useResources:rs count:n usage:usage];
++}
++- (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)start vertexCount:(NSUInteger)n {
++    assert(p == MTLPrimitiveTypeTriangle && start == 0 && n == 3); [self note:@"draw"];
++}
++- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
++    assert(g.width == 1 && t.width == 8); [self note:@"dispatch"];
++}
++- (void)fillBuffer:(id)b range:(NSRange)range value:(uint8_t)value {
++    assert(b == registered && range.length == 4 && value == 9); [self note:@"fill"];
++}
++- (void)endEncoding { [self note:@"end"]; }
++@end
++
++@interface RFCommandBuffer : NSObject
++@property(strong) NSMutableArray<MTLCommandBufferHandler> *handlers;
++@end
++@implementation RFCommandBuffer
++- (id)init { if ((self = [super init])) _handlers = [NSMutableArray new]; return self; }
++- (MTLCommandBufferStatus)status { return MTLCommandBufferStatusCompleted; }
++- (void)addCompletedHandler:(MTLCommandBufferHandler)h { [self.handlers addObject:[h copy]]; }
++- (id)open:(NSString *)kind {
++    RFEncoder *e = [RFEncoder new]; e.kind = kind; [e note:@"open"]; return e;
++}
++- (id)renderCommandEncoderWithDescriptor:(id)d { assert(d); return [self open:@"r"]; }
++- (id)computeCommandEncoder { return [self open:@"c"]; }
++- (id)computeCommandEncoderWithDescriptor:(id)d { assert(d); return [self open:@"c"]; }
++- (id)blitCommandEncoder { return [self open:@"b"]; }
++- (void)complete {
++    atomic_store(&gpuPending, false);
++    for (MTLCommandBufferHandler h in self.handlers) h((id)self);
++    [self.handlers removeAllObjects];
++}
++- (void)commit {
++    assert(!atomic_load(&gpuPending)); // a pending CB always belongs to the opposite arm in this test
++    [calls addObject:@"commit"];
++    if (holdNextCompletion) { holdNextCompletion = NO; atomic_store(&gpuPending, true); }
++    else [self complete];
++}
++@end
++
++@interface RFQueue : NSObject
++@property(nonatomic) NSUInteger adds;
++@property(strong) id attached;
++@end
++@implementation RFQueue
++- (id)commandBuffer { return [RFCommandBuffer new]; }
++- (void)addResidencySet:(id)s { assert(s); self.adds++; self.attached = s; }
++@end
++@interface RFDevice : NSObject
++@property(nonatomic) NSUInteger fences;
++@end
++@implementation RFDevice
++- (id)newCommandQueue { return [RFQueue new]; }
++- (id)newFence {
++    self.fences++;
++    expectedFence = [NSObject new];
++    return expectedFence;
++}
++@end
++
++static void check_owners(void) {
++    RFResource *tex = resource(@protocol(MTLTexture)), *view = resource(@protocol(MTLTexture));
++    RFResource *buffer = resource(@protocol(MTLBuffer)), *heap = resource(@protocol(MTLHeap));
++    assert(nx3_residency_owner((id)tex) == tex);
++    view.parentTexture = tex;
++    assert(nx3_residency_owner((id)view) == tex);
++    tex.buffer = buffer; buffer.heap = heap;
++    assert(nx3_residency_owner((id)view) == heap && nx3_residency_owner((id)buffer) == heap);
++    assert(nx3_residency_owner((id)heap) == heap && !nx3_residency_owner(nil));
++}
++
++static void check_lifetimes(void) {
++    RFSet *set = [RFSet new]; g_res = (id)set;
++    g_res_objects = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
++    RFResource *base = resource(@protocol(MTLTexture));
++    RFResource *a __attribute__((objc_precise_lifetime)) = [RFResource new];
++    RFResource *b __attribute__((objc_precise_lifetime)) = [RFResource new];
++    a.role = b.role = @protocol(MTLTexture); a.parentTexture = b.parentTexture = base;
++    nx3_res_add_live(base, __LINE__);
++    nx3_publish_texture(a); nx3_publish_texture(a); nx3_publish_texture(b);
++    nx3_res_retire_live(base);
++    assert(set.adds == 1 && [set.members containsObject:base]);
++    a = nil; assert([set.members containsObject:base]);
++    b = nil; assert(!set.members.count && set.removes == 1);
++    g_m3_retiring = nil;
++
++    RFResource *heap = resource(@protocol(MTLHeap));
++    RFResource *placed __attribute__((objc_precise_lifetime)) = [RFResource new];
++    RFResource *view __attribute__((objc_precise_lifetime)) = [RFResource new];
++    placed.role = view.role = @protocol(MTLTexture); placed.heap = heap; view.parentTexture = placed;
++    nx3_res_add_live(placed, __LINE__); nx3_publish_texture(view);
++    nx3_res_retire_live(placed); assert(set.members.count == 1 && [set.members containsObject:heap]);
++    view = nil; assert([set.members containsObject:heap]);
++    placed = nil; assert(!set.members.count && set.adds == 2 && set.removes == 2);
++    g_m3_retiring = nil;
++
++    // A reference retained by the native completion pins the resource even
++    // after its named guest object is retired.
++    RFResource *external = resource(@protocol(MTLBuffer));
++    nx3_res_add_live(external, __LINE__);
++    NX3ResidencyPin *pin __attribute__((objc_precise_lifetime));
++    @autoreleasepool { pin = nx3_pin_until_callback(external); }
++    nx3_res_retire_live(external);
++    assert(pin && [set.members containsObject:external]);
++    pin = nil; assert(!set.members.count && set.adds == 3 && set.removes == 3);
++    g_m3_retiring = nil;
++}
++
++static void exercise(unsigned frame, BOOL on, BOOL flip) {
++    const NSUInteger oldBatches = fullBatches, oldObjects = fullObjects;
++    [calls removeAllObjects];
++    nx3_set_usage_phase(frame, 0);  // the resource arm has its own 300-frame cadence
++    assert((BOOL)nx3_residency_fence_on() == on);
++    NX3FenceEpoch *epoch = nx3_epoch;
++    uint64_t encoders = atomic_load(&epoch->encoders[on]);
++    uint64_t batches = atomic_load(&epoch->declarations[on]), objects = atomic_load(&epoch->objects[on]);
++    id<MTL4CommandBuffer> cb = rec_cb_new();
++    [cb beginCommandBufferWithAllocator:nil];
++    id<MTL4RenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:[MTLRenderPassDescriptor renderPassDescriptor]];
++    [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [r endEncoding];
++    // Deferred calls have not been explicitly published yet. Even when the
++    // native encoders open after the switch, this CB must retain its begin arm.
++    if (flip) {
++        nx3_set_usage_phase(frame + 1, 0);
++        assert((BOOL)nx3_residency_fence_on() != on);
++        assert(atomic_load(&epoch->closed) && !atomic_load(&epoch->reported));
++        assert(atomic_load(&epoch->outstanding) == 1);
++    }
++    id<MTL4ComputeCommandEncoder> c = [cb computeCommandEncoder];
++    [c dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)];
++    [c fillBuffer:(id)registered range:NSMakeRange(0,4) value:9];
++    [c dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)];
++    [c endEncoding]; [cb endCommandBuffer]; rec_commit(cb, nil); rec_drain();
++    NSString *want = on ?
++        @"r.open r.wait r.draw r.draw r.update r.end c.open c.wait c.dispatch c.update c.end b.open b.wait b.fill b.update b.end c.open c.wait c.dispatch c.update c.end commit" :
++        @"r.open r.declare r.draw r.draw r.end c.open c.declare c.dispatch c.end b.open b.fill b.end c.open c.declare c.dispatch c.end commit";
++    NSString *got = [calls componentsJoinedByString:@" "];
++    if (![got isEqualToString:want]) fprintf(stderr,"frame %u on %d: %s\n",frame,(int)on,got.UTF8String);
++    assert([got isEqualToString:want]);
++    assert(fullBatches-oldBatches == (on ? 0 : 3) && fullObjects-oldObjects == (on ? 0 : 6));
++    assert(atomic_load(&epoch->encoders[on]) == encoders + 4);
++    assert(atomic_load(&epoch->declarations[on]) == batches + (fullBatches-oldBatches));
++    assert(atomic_load(&epoch->objects[on]) == objects + (fullObjects-oldObjects));
++    assert(atomic_load(&epoch->outstanding) == 0);
++    if (flip) assert(atomic_load(&epoch->reported));
++}
++
++static void check_cross_arm_commit(NX3Device *dev, unsigned first) {
++    nx3_set_usage_phase(first, 0);
++    NX3CommandBuffer *old = [dev newCommandBuffer];
++    [old beginCommandBufferWithAllocator:nil]; [old endCommandBuffer];
++    id<MTL4CommandBuffer> older[] = {(id)old};
++    holdNextCompletion = YES; [g_q4 commit:older count:1];
++    assert(atomic_load(&gpuPending));
++
++    nx3_set_usage_phase(first + 300, 0);
++    NX3CommandBuffer *next = [dev newCommandBuffer];
++    [next beginCommandBufferWithAllocator:nil]; [next endCommandBuffer];
++    dispatch_semaphore_t entered = dispatch_semaphore_create(0), finished = dispatch_semaphore_create(0);
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
++        id<MTL4CommandBuffer> newer[] = {(id)next};
++        dispatch_semaphore_signal(entered);
++        [g_q4 commit:newer count:1];
++        dispatch_semaphore_signal(finished);
++    });
++    assert(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
++    assert(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC/5)));
++    [(RFCommandBuffer *)old.native complete];
++    assert(!dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
++}
++
++int main(int argc, char **argv) { @autoreleasepool {
++    assert(argc == 3);
++    setenv("DM_NVN_ENC_THREAD", argv[1], 1);
++    if (!strcmp(argv[2],"default")) unsetenv("DM_METAL3_RESIDENCY_FENCE");
++    else setenv("DM_METAL3_RESIDENCY_FENCE",argv[2],1);
++    unsetenv("DM_METAL3_RO_TEXTURES"); unsetenv("DM_METAL3_RO_PIPELINES");
++    const BOOL ab = !strcmp(argv[2],"ab"), off = !strcmp(argv[2],"0");
++    assert(nx3_residency_fence_mode() == (off ? 0 : ab ? 2 : 1));
++    calls = [NSMutableArray new]; check_owners(); check_lifetimes();
++    RFDevice *driver = [RFDevice new];
++    NX3Device *dev = [NX3Device new]; dev.native = (id)driver; g_dev = (id)dev;
++    RFQueue *mainQueue = [dev newCommandQueue], *other = [dev newCommandQueue];
++    assert(mainQueue != other);
++    g_q4 = (id)[dev newMTL4CommandQueueWithDescriptor:[NX3QueueDescriptor new] error:NULL];
++    assert(((NX3Queue *)g_q4).native == (id)mainQueue);
++    NX3Queue *sameQueue = [dev newMTL4CommandQueueWithDescriptor:[NX3QueueDescriptor new] error:NULL];
++    assert(sameQueue.native == (id)mainQueue && sameQueue.fence == expectedFence);
++    if (!off) {
++        id set = [NSObject new]; [g_q4 addResidencySet:nil]; [g_q4 addResidencySet:set]; [sameQueue addResidencySet:set];
++        assert(mainQueue.adds == 1 && mainQueue.attached == set && other.adds == 0);
++    }
++    RFResource *one = resource(@protocol(MTLBuffer)), *two = resource(@protocol(MTLBuffer));
++    one.gpuAddress = 0x1000; two.gpuAddress = 0x2000; one.length = two.length = 4096;
++    registered = one; secondResource = two; nx3_register(one); nx3_register(two);
++    if (ab) {
++        exercise(299, NO, YES); exercise(300, YES, NO);
++        exercise(599, YES, YES); exercise(600, NO, NO);
++        check_cross_arm_commit(dev, 900);
++        check_cross_arm_commit(dev, 1200);
++    } else { exercise(0, !off, NO); exercise(600, !off, NO); }
++    // An off-queue command buffer must not accidentally inherit the main
++    // encoder's fence or its fast path, even if the wrapper carries its state.
++    NX3CommandBuffer *diagnostic = [NX3CommandBuffer new];
++    diagnostic.queue = (id)other; diagnostic.fenceQueue = ((NX3Queue *)g_q4).fenceQueue;
++    [diagnostic beginCommandBufferWithAllocator:nil];
++    [calls removeAllObjects];
++    id<MTL4RenderCommandEncoder> render = [diagnostic renderCommandEncoderWithDescriptor:[MTLRenderPassDescriptor renderPassDescriptor]];
++    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [render endEncoding]; [diagnostic endCommandBuffer]; [diagnostic.native commit];
++    assert([[calls componentsJoinedByString:@" "] isEqualToString:@"r.open r.declare r.draw r.end commit"]);
++    assert(other.adds == 0);
++    assert(driver.fences == (off ? 0 : 1));
++    printf("PASS residency-fence=%s deferred=%s: native declarations, fence order, main queue, residency owners and recorder\n",argv[2],argv[1]);
++    return 0;
++} }
 diff --git a/dm/gfx/nvn/tests/t_metal3_bindings.m b/dm/gfx/nvn/tests/t_metal3_bindings.m
 new file mode 100644
 index 0000000000000000000000000000000000000000..a9ae15c5652dd8e07e98350c1a68cc923fa20838

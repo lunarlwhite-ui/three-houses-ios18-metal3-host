@@ -206,29 +206,42 @@ def verify_app(app, note):
 
 def native_tests(repo, root, env, note):
     tests = repo / "dm/gfx/nvn/tests"
+    residency = tests / "t_m3_residency_fence.m"
+    # The older recording sinks exercise the V5 encoder and do not emulate
+    # a device with fences. The V6 test below covers both arms explicitly.
+    legacy_env = dict(env, DM_METAL3_RESIDENCY_FENCE="0") if residency.is_file() else env
     compiler = ["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-framework", "Foundation",
                 "-framework", "Metal", "-framework", "QuartzCore", "-I", repo]
     groups = tests / "t_m3_read_pipeline_groups.m"
     if groups.is_file():
         probe = root / "test-read-pipeline-groups"
         run([*compiler, groups, "-o", probe], cwd=repo, env=env)
-        run([probe], cwd=repo, env=env)
+        run([probe], cwd=repo, env=legacy_env)
         note["read_pipeline_groups_test"] = "passed"
 
     profile = tests / "t_m3_deferred_profile.m"
     if profile.is_file():
         probe = root / "test-deferred-profile"
         run([*compiler, profile, "-o", probe], cwd=repo, env=env)
-        run([probe, "0"], cwd=repo, env=env)
-        run([probe, "1"], cwd=repo, env=env)
+        run([probe, "0"], cwd=repo, env=legacy_env)
+        run([probe, "1"], cwd=repo, env=legacy_env)
         note["pass_profile_test"] = {"direct": "passed", "deferred": "passed"}
 
     fragment = tests / "t_m3_fragment_trial.m"
     if fragment.is_file():
         probe = root / "test-fragment-trial"
         run([*compiler, fragment, "-o", probe], cwd=repo, env=env)
-        run([probe], cwd=repo, env=env)
+        run([probe], cwd=repo, env=legacy_env)
         note["fragment_trial_test"] = "passed"
+
+    if residency.is_file():
+        probe = root / "test-residency-fence"
+        run([*compiler, residency, "-o", probe], cwd=repo, env=env)
+        modes = ("default", "0", "1", "ab")
+        for encoder_thread in ("0", "1"):
+            for mode in modes:
+                run([probe, encoder_thread, mode], cwd=repo, env=env)
+        note["residency_fence_test"] = {"modes": list(modes), "direct": "passed", "deferred": "passed"}
 
 
 def main():
