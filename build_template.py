@@ -223,6 +223,13 @@ def native_tests(repo, root, env, note):
         run([probe, "1"], cwd=repo, env=env)
         note["pass_profile_test"] = {"direct": "passed", "deferred": "passed"}
 
+    fragment = tests / "t_m3_fragment_trial.m"
+    if fragment.is_file():
+        probe = root / "test-fragment-trial"
+        run([*compiler, fragment, "-o", probe], cwd=repo, env=env)
+        run([probe], cwd=repo, env=env)
+        note["fragment_trial_test"] = "passed"
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
