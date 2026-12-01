@@ -722,10 +722,10 @@ index 0000000000000000000000000000000000000000..d9fbc072be0d6959a9a3088bfcc1442f
 +#define MTL4SpecializedFunctionDescriptor NX3SpecializedFunctionDescriptor
 diff --git a/dm/gfx/nvn/nvn_metal3_fragment_trial.inc b/dm/gfx/nvn/nvn_metal3_fragment_trial.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..da7af08b95e2795666036262fbdcd579a6e8a552
+index 0000000000000000000000000000000000000000..01ca3bc053050349db6b3cb6807e6f0f53dafcc6
 --- /dev/null
 +++ b/dm/gfx/nvn/nvn_metal3_fragment_trial.inc
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,146 @@
 +// Optional local MSL experiment. The manifest and shader sources stay in Documents.
 +typedef enum { NXFragOff, NXFragStock, NXFragCandidate, NXFragAB } NXFragMode;
 +static _Atomic int nx_frag_mode;
@@ -840,14 +840,19 @@ index 0000000000000000000000000000000000000000..da7af08b95e2795666036262fbdcd579
 +    }
 +    id<MTLRenderPipelineState> alt = arm ? p.candidate : p.stock;
 +    if (!p.ready || !alt) return canonical;
-+    if (!(p.functions.seenArms & (1u << arm))) {
-+        p.functions.seenArms |= 1u << arm;
-+        MLOG("fragment trial: hit arm=%s frame=%llu key=%s",arm?"candidate":"stock",(unsigned long long)frame,p.functions.key.UTF8String);
-+    }
-+    uint64_t before = atomic_fetch_add_explicit(&nx_frag_draw_counts[arm],1,memory_order_relaxed);
-+    if (!before) MLOG("fragment trial: first %s draw in window, frame=%llu key=%s",arm?"candidate":"stock",(unsigned long long)frame,p.functions.key.UTF8String);
 +    return alt;
 +}
++
++// Selection is speculative. Count only after a nonempty direct draw has actually been issued.
++static void nx_frag_issued(NXFragPair *pair, unsigned kind, uint64_t frame) {
++    if (kind < 2 && !(pair.seenArms & (1u << kind))) {
++        pair.seenArms |= 1u << kind;
++        MLOG("fragment trial: hit arm=%s frame=%llu key=%s",kind?"candidate":"stock",(unsigned long long)frame,pair.key.UTF8String);
++    }
++    uint64_t before = atomic_fetch_add_explicit(&nx_frag_draw_counts[kind],1,memory_order_relaxed);
++    if (!before && kind < 2) MLOG("fragment trial: first %s draw in window, frame=%llu key=%s",kind?"candidate":"stock",(unsigned long long)frame,pair.key.UTF8String);
++}
++#define NX_FRAG_ISSUE_DIRECT(count, ...) do { __VA_ARGS__; if (trialPair && (count) > 0) nx_frag_issued(trialPair,trialKind,atomic_load(&g_cur_frame)); } while (0)
 +
 +static void nx_frag_phase(uint64_t frame, long phase) {
 +    if (!nx_frag_mode || !frame || frame % (uint64_t)g_ab_len) return;
@@ -1081,7 +1086,7 @@ index 0000000000000000000000000000000000000000..0960768dabe90304bbc3ae447695f8fc
 +    a.startOfFragmentSampleIndex=slot+2; a.endOfFragmentSampleIndex=slot+3;
 +}
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f15426fa0 100644
+index ddc242dbd206aaa2a105be527e3d450c210c0ef9..c3acccbcae9a627a1c4314d175313a9c4e019d80 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -73,6 +73,26 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
@@ -1590,7 +1595,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      if (!g_mdi_waits++) MLOG("indirect-count multi-draw: first wait for the GPU-written count at frame %llu pass %llu", (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass);
  }
  static uint32_t mdi_count(uint64_t cnt) {
-@@ -11618,6 +11768,31 @@ static void draw_multi(const p_multi_draw *m) {
+@@ -11618,6 +11768,34 @@ static void draw_multi(const p_multi_draw *m) {
  }
  static void draw_(const p_draw *dw, const p_draw_idx *di);
  static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (dw && dw->prim == DM_PRIM_MESH_TASKS) mesh_tasks_draw(dw); else draw_(dw, di); cp_end(5, start); }
@@ -1619,24 +1624,98 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
 +    return allowed;
 +}
 +#endif
++#if !DM_METAL3
++#define NX_FRAG_ISSUE_DIRECT(count, ...) do { __VA_ARGS__; } while (0)
++#endif
  static void draw_(const p_draw *dw, const p_draw_idx *di) {
      g_draw_binst = (uint32_t)(dw ? dw->base_instance : di ? di->base_instance : 0);   // c0 + 0x644 of the stages that read the driver segment (encode_args)
      if (passdump()) { NvProg *p = g_geo_program ? g_geo_program : S.prog ? prog_get(S.prog) : nil;
-@@ -11761,6 +11936,13 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+@@ -11761,6 +11939,16 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
      if (g_pso_lmap) { g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz); g_pso_dirty = 1; }   // The next draw fetches again according to its own situation
      __unsafe_unretained id<MTLRenderPipelineState> ps = cur_ps;
      if (!ps) { PD("Z %llu draw skipped: no render pipeline (vertex %s fragment %s)", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); return; }
 +#if DM_METAL3
-+    if (pr->sh[1] && pr->sh[1]->localFragmentTrial) {
++    NXFragPair *trialPair = nil; unsigned trialKind = 2;
++    // A guest-indirect draw may have zero work. Never use it to establish trial coverage.
++    if (pr->sh[1] && pr->sh[1]->localFragmentTrial && !(dw ? dw->ind : di->ind)) {
++        trialPair = objc_getAssociatedObject(pr->sh[1]->fn,&nx_frag_fn_key);
 +        unsigned arm = nx_frag_mode == NXFragCandidate || (nx_frag_mode == NXFragAB && (atomic_load(&g_ab_phase) & 1));
 +        if (nx_frag_draw_allowed()) ps = nx_frag_select(cur_ps,arm,atomic_load(&g_cur_frame));
-+        if (ps == cur_ps) atomic_fetch_add_explicit(&nx_frag_draw_counts[2],1,memory_order_relaxed);
++        if (ps != cur_ps) trialKind = arm;
 +    }
 +#endif
      if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
      if (g_sm_pass && g_sm_applied != g_sm_cur) {   // the layer this draw goes to (see g_sm_plan)
          MTLVertexAmplificationViewMapping vm = {0, (uint32_t)(g_sm_cur - g_sm_lo)}; [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm]; g_sm_applied = g_sm_cur; }
-@@ -12042,6 +12224,15 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
+@@ -11902,7 +12090,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+     if (g_mtk.on) { mtk_encode(en); return; }
+     if (g_geo_mesh.on) { geo_mesh_encode(en); return; }
+     if (g_geo_program) {
+-        if (g_geo_count) enc_r_draw_indexed(en, mp, g_geo_count, MTLIndexTypeUInt32, g_geo_indices, g_geo_index_bytes, 1, 0, (uint32_t)g_draw_binst);   // geo_lean_tri's slots
++        if (g_geo_count) NX_FRAG_ISSUE_DIRECT(g_geo_count, enc_r_draw_indexed(en, mp, g_geo_count, MTLIndexTypeUInt32, g_geo_indices, g_geo_index_bytes, 1, 0, (uint32_t)g_draw_binst));   // geo_lean_tri's slots
+         else enc_r_draw_indexed_indirect(en, mp, MTLIndexTypeUInt32, g_geo_indices, g_geo_index_bytes, g_geo_args);
+         return;
+     }
+@@ -11919,13 +12107,13 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+             enc_r_draw_indexed_indirect(en, mp, ty, ig, il, mdx ? mdx : ((__bridge id<MTLBuffer>)ab).gpuAddress + ao); if (mdx) mdx_chain(di->mdi_cnt, di->mdi_i, mp, ty, ig, il); }
+     } else if (dw && prim == 7) {   // Quads: shared indices 0,1,2,0,2,3
+         quad_ib_make();
+-        if (dw->count >= 4) enc_r_draw_indexed(en, mp, (dw->count / 4) * 6, MTLIndexTypeUInt32, g_quad_gpu, g_quad_ib.length, dw->instances > 0 ? dw->instances : 1, dw->first, dw->base_instance);
++        if (dw->count >= 4) NX_FRAG_ISSUE_DIRECT((dw->count / 4) * 6, enc_r_draw_indexed(en, mp, (dw->count / 4) * 6, MTLIndexTypeUInt32, g_quad_gpu, g_quad_ib.length, dw->instances > 0 ? dw->instances : 1, dw->first, dw->base_instance));
+     } else if (dw && prim == 6) {   // triangle fans (13 Sentinels): shared indices (0, i, i+1), first as the base vertex
+         fan_ib_make();
+-        if (dw->count >= 3) enc_r_draw_indexed(en, mp, (dw->count - 2) * 3, MTLIndexTypeUInt32, g_fan_gpu, g_fan_ib.length, dw->instances > 0 ? dw->instances : 1, dw->first, dw->base_instance);
++        if (dw->count >= 3) NX_FRAG_ISSUE_DIRECT((dw->count - 2) * 3, enc_r_draw_indexed(en, mp, (dw->count - 2) * 3, MTLIndexTypeUInt32, g_fan_gpu, g_fan_ib.length, dw->instances > 0 ? dw->instances : 1, dw->first, dw->base_instance));
+     } else if (dw) {
+-        if (dw->count && (dw->instances > 1 || dw->base_instance)) enc_r_draw_instanced(en, mp, dw->first, dw->count, dw->instances > 0 ? dw->instances : 1, dw->base_instance);
+-        else if (dw->count) enc_r_draw(en, mp, dw->first, dw->count);
++        if (dw->count && (dw->instances > 1 || dw->base_instance)) NX_FRAG_ISSUE_DIRECT(dw->count, enc_r_draw_instanced(en, mp, dw->first, dw->count, dw->instances > 0 ? dw->instances : 1, dw->base_instance));
++        else if (dw->count) NX_FRAG_ISSUE_DIRECT(dw->count, enc_r_draw(en, mp, dw->first, dw->count));
+     } else {
+         if (prim == 6 || prim == 7) {
+                                         // indexed triangle fans / quads (13 Sentinels): at replay the indices are read from guest memory and expanded into a 32-bit triangle list in this frame's arena (as for 8-bit indices)
+@@ -11941,7 +12129,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+             // With primitive restart on, the restart index (compared before the base vertex is added) ends a fan or quad and the next one starts after it: they were joined across it,
+             // and the extra triangles cleared parts of Luigi's Mansion 3's cached shadow depth (straight light edges on the garage floor, PR #110). At most nt triangles come out
+             uint32_t count = nvn_expand_primitive(d, src, (uint32_t)di->count, (unsigned)isz, (unsigned)prim, S.restart.on, S.restart.index);
+-            if (count) enc_r_draw_indexed(en, mp, count, MTLIndexTypeUInt32, g_cur_arena->gpu + off, (NSUInteger)count * 4, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
++            if (count) NX_FRAG_ISSUE_DIRECT(count, enc_r_draw_indexed(en, mp, count, MTLIndexTypeUInt32, g_cur_arena->gpu + off, (NSUInteger)count * 4, di->instances ? di->instances : 1, di->base_vertex, di->base_instance));
+             if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)di->count); g_rt_range_pending = 0; }
+             return;
+         }
+@@ -11951,7 +12139,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+             if (prim == 3 || prim == 5 || prim == 11 || prim == 13) { static int once; if (!once++) MLOG("8-bit indices in a strip (primitive %d, first case pass %llu): a primitive restart index 0xff stays 0x00ff when widened, which Metal does not restart on", prim, g_stat_pass); }
+             const wide_ent *w = wide_wanted(di) ? wide_find(di) : NULL;
+             if (w && w->gpu) {   // written earlier in this submission: widened on the GPU before this pass (wide_run)
+-                enc_r_draw_indexed(en, mp, di->count, MTLIndexTypeUInt16, w->gpu, (NSUInteger)di->count * 2, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
++                NX_FRAG_ISSUE_DIRECT(di->count, enc_r_draw_indexed(en, mp, di->count, MTLIndexTypeUInt16, w->gpu, (NSUInteger)di->count * 2, di->instances ? di->instances : 1, di->base_vertex, di->base_instance));
+                 if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)di->count); g_rt_range_pending = 0; }
+                 return;
+             }
+@@ -11961,18 +12149,19 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+             id<MTLBuffer> ab; size_t off = arena_alloc(((size_t)di->count * 2 + 15) & ~(size_t)15, &ab);
+             uint16_t *d = (uint16_t *)((uint8_t *)ab.contents + off); src += mo;
+             for (int32_t i = 0; i < di->count; i++) d[i] = src[i];
+-            enc_r_draw_indexed(en, mp, di->count, MTLIndexTypeUInt16, g_cur_arena->gpu + off, (NSUInteger)di->count * 2, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
++            NX_FRAG_ISSUE_DIRECT(di->count, enc_r_draw_indexed(en, mp, di->count, MTLIndexTypeUInt16, g_cur_arena->gpu + off, (NSUInteger)di->count * 2, di->instances ? di->instances : 1, di->base_vertex, di->base_instance));
+             if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)di->count); g_rt_range_pending = 0; }
+             return;
+         }
+         void *mb; uint64_t mo;
+         uint64_t gpu;
+         if (!mtl_gpu_addr(di->ibuf, (uint64_t)di->count * (di->itype == 1 ? 2 : 4), &mb, &mo, &gpu)) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
+-        if (di->count) enc_r_draw_indexed(en, mp, di->count, di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, gpu, ((__bridge id<MTLBuffer>)mb).length - mo,
+-                di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
++        if (di->count) NX_FRAG_ISSUE_DIRECT(di->count, enc_r_draw_indexed(en, mp, di->count, di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, gpu, ((__bridge id<MTLBuffer>)mb).length - mo,
++                di->instances ? di->instances : 1, di->base_vertex, di->base_instance));
+     }
+     if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)(dw ? dw->count : di->count)); g_rt_range_pending=0; }
+ }
++#undef NX_FRAG_ISSUE_DIRECT
+ static nvn_hmap g_cps = {.klen = sizeof(void *)};
+ static void warm_claim(void) {
+     if (!atomic_exchange_explicit(&g_warm_ready, 0, memory_order_acq_rel)) return;
+@@ -12042,6 +12231,15 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
      args_dirty_all();
      return e;
  }
@@ -1652,7 +1731,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
  static void dispatch(const p_dispatch *dp) {
      zskip_clear();
      g_wr_epoch++; g_mdx_epoch++;
-@@ -12076,7 +12267,7 @@ static void dispatch(const p_dispatch *dp) {
+@@ -12076,7 +12274,7 @@ static void dispatch(const p_dispatch *dp) {
          id<MTLComputeCommandEncoder> ce = pg_compute();
          enc_c_pso(ce, ps);
          enc_c_args(ce, ((__bridge id<MTLBuffer>)ub).gpuAddress + uo, 0); enc_c_args(ce, ((__bridge id<MTLBuffer>)sb).gpuAddress + so, 1); enc_c_args(ce, ((__bridge id<MTLBuffer>)db).gpuAddress + dof, 2);   // Built-in compute kernel: cold path, take the addresses directly
@@ -1661,7 +1740,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
          enc_c_end(ce);
          return;
      }
-@@ -12105,8 +12296,8 @@ static void dispatch(const p_dispatch *dp) {
+@@ -12105,8 +12303,8 @@ static void dispatch(const p_dispatch *dp) {
          if (g_c0_dim_buf) { [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)ib sourceOffset:io toBuffer:g_c0_dim_buf destinationOffset:g_c0_dim_off size:12];
              if (dm_sdk_ounce()) [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)ib sourceOffset:io toBuffer:g_c0_dim_buf destinationOffset:g_c0_dim_off - DMSH_C0_DISPATCH + DMSH_C0_DISPATCH_NVN2 size:12];
              [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()]; }
@@ -1672,7 +1751,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      if (own) enc_c_end(ce);
  }
  // GPU: texture -> buffer (row stride taken from SetCopyRowStride, layer stride from SetCopyImageStride, 0 = tightly packed)
-@@ -12436,7 +12627,7 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
+@@ -12436,7 +12634,7 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
          ser_gate(); id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
          if (depth) [en setDepthStencilState:scopy ? dss_s : dss];
          [en setArgumentTable:at atStages:MTLRenderStageFragment];
@@ -1681,7 +1760,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
          [en setViewport:(MTLViewport){dr->xoffset, dr->yoffset, dr->width, dr->height, 0, 1}];
          [en setScissorRect:(MTLScissorRect){(NSUInteger)dr->xoffset, (NSUInteger)dr->yoffset, (NSUInteger)dr->width, (NSUInteger)dr->height}];
          [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
-@@ -12501,7 +12692,7 @@ static void draw_tex(const p_draw_tex *c) {
+@@ -12501,7 +12699,7 @@ static void draw_tex(const p_draw_tex *c) {
          a.texture = d; a.level = lv; a.slice = sl; a.loadAction = MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
          ser_gate(); id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
          [en setArgumentTable:at atStages:MTLRenderStageFragment];
@@ -1690,7 +1769,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
          [en setViewport:(MTLViewport){0, 0, tw, th, 0, 1}];
          [en setScissorRect:(MTLScissorRect){sx, sy, ex - sx, ey - sy}];
          [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
-@@ -12643,14 +12834,20 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
+@@ -12643,14 +12841,20 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
      if (!memcmp(e->key, key, sizeof key)) return e->sc ? e : NULL;
      memcpy(e->key, key, sizeof key); e->sc = nil; e->fresh = 1;
      NSError *err = nil;
@@ -1711,7 +1790,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat,
                       (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height);
      else MLOG("DLSS: MetalFX temporal scaler %lux%lu → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu", (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height,
-@@ -12693,18 +12890,20 @@ static void dlss_eval(const p_dlss *c) {
+@@ -12693,18 +12897,20 @@ static void dlss_eval(const p_dlss *c) {
      rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
          sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = out; sc.exposureTexture = expo;
          sc.inputContentWidth = iw; sc.inputContentHeight = ih;
@@ -1733,7 +1812,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      });
      if (c->tex[DLSS_BIAS]) { static int once; if (!once++) MLOG("[RED] DLSS: the game's bias mask (a reactive mask for MetalFX) is not passed on"); }
  }
-@@ -12813,6 +13012,9 @@ static void sub_cut(void) {
+@@ -12813,6 +13019,9 @@ static void sub_cut(void) {
      if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
      up_flush();
      uint64_t f = atomic_load(&g_cur_frame); gpu_tag_begin(f);
@@ -1743,7 +1822,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      uint32_t k = g_seg++; seg_clk *sc = NULL;   // reports encoded so far keep this segment's GPU times (seg_ts)
      if (seg_ts()) { if (!g_sclk) { g_sclk = calloc(1, sizeof *g_sclk); atomic_store(&g_sclk->refs, 1); } sc = g_sclk; atomic_fetch_add(&sc->refs, 1); }
      cbs_list *cbs = cbs_take(); uint64_t cbs_fence = g_fence + 1;
-@@ -12832,6 +13034,9 @@ static void sub_cut(void) {
+@@ -12832,6 +13041,9 @@ static void sub_cut(void) {
      if (rec_on()) rec_publish();   // the segment reaches the encode thread now, not when its block of records fills
      g_cb = rec_cb_new();
      [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];   // one allocator encodes several command buffers in sequence; it is reset only once its fence (the last segment) has passed, when a later submission starts
@@ -1753,7 +1832,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      g_cut_draw0 = g_stat_draw;
      if (!g_cuts++) MLOG("segmented submission: first segment submitted at frame %llu pass %llu", (unsigned long long)f, (unsigned long long)g_stat_pass);
  }
-@@ -13606,7 +13811,7 @@ static int fx_mode(void) {
+@@ -13606,7 +13818,7 @@ static int fx_mode(void) {
      if (e && (!strcmp(e, "metalfx") || !strcmp(e, "1"))) v = 1;
      else if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) v = 0;
      else if (e && *e) MLOG("[RED] DM_PRESENT_UPSCALE=%s: metalfx or off; keeping %s", e, v ? "metalfx" : "off");
@@ -1762,7 +1841,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
      return g_fx_mode = v;
  }
-@@ -13627,11 +13832,13 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
+@@ -13627,11 +13839,13 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
          if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
          res_remove(fx->in); res_remove(fx->out); fx->sc = nil; fx->in = fx->out = nil;
          uint64_t t0 = now_ns(); NSError *e = nil;
@@ -1777,7 +1856,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
          fx->made_at = g_present_n; fx->made++;
          if (!sc) { memcpy(fx->refused, key, sizeof key);
              MLOG("present upscaling: MetalFX makes no spatial scaler for %lux%lu format %lu → %lux%lu format %lu%s; this size is scaled bilinearly", (unsigned long)cw, (unsigned long)ch, (unsigned long)raw.pixelFormat,
-@@ -13655,7 +13862,7 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
+@@ -13655,7 +13869,7 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
      [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the scaler's encoders come after the copy
      [ce endEncoding];
      fx->sc.colorTexture = fx->in; fx->sc.inputContentWidth = cw; fx->sc.inputContentHeight = ch; fx->sc.outputTexture = fx->out;
@@ -1786,7 +1865,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      return fx->out;
  }
  // ---------- A game's own upscaler drawn by MetalFX (DM_UPSCALER) ----------
-@@ -13679,7 +13886,7 @@ static int up_mfx_on(void) {
+@@ -13679,7 +13893,7 @@ static int up_mfx_on(void) {
      if (v >= 0) return v;
      const char *e = getenv("DM_UPSCALER"); v = e && !strcmp(e, "metalfx");
      if (e && *e && strcmp(e, "metalfx") && strcmp(e, "game")) MLOG("[RED] DM_UPSCALER=%s: metalfx or game; keeping the game's", e);
@@ -1795,7 +1874,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      if (v) MLOG("upscaler (DM_UPSCALER): metalfx, the game's upscaler shaders (%d, from the shader map) are drawn by MetalFX's spatial scaler", DM_GAME_UPSCALER_N);
      return v;
  }
-@@ -13729,12 +13936,14 @@ static up_mfx_scaler *up_mfx_scaler_for(NSUInteger iw, NSUInteger ih, NSUInteger
+@@ -13729,12 +13943,14 @@ static up_mfx_scaler *up_mfx_scaler_for(NSUInteger iw, NSUInteger ih, NSUInteger
      if (e->in) { res_remove(e->in); defer_obj_release(e->in); } if (e->out) { res_remove(e->out); defer_obj_release(e->out); }   // a recorded scale still holds them
      *e = (up_mfx_scaler){.key = {iw, ih, ow, oh, (NSUInteger)srgb}, .refused = 1};
      NSError *err = nil; uint64_t t0 = now_ns();
@@ -1811,7 +1890,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      id<MTLTexture> in = nil, out = nil, read = nil;
      if (sc) {
          MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:iw height:ih mipmapped:NO];
-@@ -13798,7 +14007,7 @@ static int up_mfx_encode(NvShader *cs) {
+@@ -13798,7 +14014,7 @@ static int up_mfx_encode(NvShader *cs) {
      NSUInteger cw = (NSUInteger)ir.width, ch = (NSUInteger)ir.height;
      rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // the real command buffer, on the encoding thread when it runs (iOS's default)
          sc.colorTexture = color; sc.outputTexture = result; sc.inputContentWidth = cw; sc.inputContentHeight = ch;
@@ -1820,7 +1899,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      });
      g_last_end_relaxed = 0;   // the next pass waits for the scaler whole (enc_r_begin_pass)
      if (!direct && !copy_t2t_draw(e->read, out, 0, 0, 0, 0, &at0o, &orr, 0, 0)) {
-@@ -13829,14 +14038,17 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+@@ -13829,14 +14045,17 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
      if (!en) { MLOG("[RED] failed to create the M4 present render encoder"); return 0; }
      [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
      [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
@@ -1840,7 +1919,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
      m4_end(en);
      return up ? PRESENT_METALFX : PRESENT_STANDARD;
-@@ -13941,7 +14153,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -13941,7 +14160,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
  
      CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
      if (!layer) return 0;
@@ -1853,7 +1932,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
  #if TARGET_OS_OSX
      if (!layer.displaySyncEnabled) layer.displaySyncEnabled = YES;   // Windowed mode follows the display's vsync to prevent tearing
  #endif
-@@ -13973,7 +14190,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -13973,7 +14197,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
      }];
      id<MTL4CommandBuffer> buffers[] = {cb};
      pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
@@ -1863,7 +1942,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
      if (target_ts > 0) {
          static double leads[300], e2e[300];   // e2e: game enqueue -> system-scheduled present (including the time waiting in the queue for the display-link callback), the full span of input latency that our side can read
          static uint64_t lead_n;
-@@ -13989,8 +14208,15 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -13989,8 +14215,15 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
                   (unsigned long long)g_link_dropped, a[149], a[0], b[149], b[0], b[299]);
          }
      }
@@ -1879,7 +1958,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..a704d44e511089db908df9e9567a8e8f
  #if TARGET_OS_SIMULATOR   // The iOS simulator SDK has no presentation-time callback and no minimum display duration (used only for picture acceptance, display-link ticks are not counted)
      (void)period; [dr present];
  #else
-@@ -14002,6 +14228,11 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -14002,6 +14235,11 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
      // Each frame is displayed for at least one present period: when the GPU completion time jitters around a 120 Hz refresh boundary, the paired "25 ms + 8.33 ms" stutter no longer appears
      if (target_ts > 0) [dr present];
      else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
@@ -2096,10 +2175,10 @@ index 0000000000000000000000000000000000000000..9a7896dd81cd68cd09051d3f6e6a807f
 +}
 diff --git a/dm/gfx/nvn/tests/t_m3_fragment_trial.m b/dm/gfx/nvn/tests/t_m3_fragment_trial.m
 new file mode 100644
-index 0000000000000000000000000000000000000000..df9c35f83a5cc68ee00d68b8a9e625c8df598ab0
+index 0000000000000000000000000000000000000000..7d24a74f90bff301c76e4aa53b10c437fad412a7
 --- /dev/null
 +++ b/dm/gfx/nvn/tests/t_m3_fragment_trial.m
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,75 @@
 +// Run on a macOS builder; a real GPU and game resources are not required.
 +#import <Foundation/Foundation.h>
 +#import <Metal/Metal.h>
@@ -2164,7 +2243,14 @@ index 0000000000000000000000000000000000000000..df9c35f83a5cc68ee00d68b8a9e625c8
 +    assert(nx_frag_select((id)special,1,17)==special); // a different alpha/logic/uint function object
 +    d.fragmentFunction=fn; NSObject *broken=[NSObject new]; device.fail=pair.candidate;
 +    nx_frag_note_pipeline((id)broken,(id)d); assert(nx_frag_select((id)broken,0,18)==broken && nx_frag_select((id)broken,1,19)==broken);
-+    assert(atomic_load(&nx_frag_draw_counts[0])==2 && atomic_load(&nx_frag_draw_counts[1])==1);
++    assert(!atomic_load(&nx_frag_draw_counts[0]) && !atomic_load(&nx_frag_draw_counts[1]) && !atomic_load(&nx_frag_draw_counts[2]));
++    NXFragPair *trialPair = pair; unsigned trialKind = 0, issued = 0;
++    if (NO) NX_FRAG_ISSUE_DIRECT(4, issued++); // missing index buffer / early return: no native command
++    NX_FRAG_ISSUE_DIRECT(0, issued++);         // an empty command cannot prove coverage
++    NX_FRAG_ISSUE_DIRECT(4, issued++); NX_FRAG_ISSUE_DIRECT(4, issued++);
++    trialKind=1; NX_FRAG_ISSUE_DIRECT(6, issued++);
++    trialKind=2; NX_FRAG_ISSUE_DIRECT(6, issued++);
++    assert(issued==5 && atomic_load(&nx_frag_draw_counts[0])==2 && atomic_load(&nx_frag_draw_counts[1])==1 && atomic_load(&nx_frag_draw_counts[2])==1);
 +    nx_frag_phase(24,3); assert(atomic_load(&nx_frag_draw_counts[0])==0 && atomic_load(&nx_frag_draw_counts[1])==0);
 +    puts("PASS local fragment pair, cold descriptor, variants and fallback"); return 0;
 +} }
