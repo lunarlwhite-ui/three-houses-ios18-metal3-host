@@ -1391,7 +1391,7 @@ index 0000000000000000000000000000000000000000..d065487b375e07b510a0d91fce2ee744
 +    pthread_mutex_unlock(&g_res_mu);
 +} }
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440de3b6f73 100644
+index ddc242dbd206aaa2a105be527e3d450c210c0ef9..85a78ed8f2692a343168801a8047bce09093c0ad 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -73,6 +73,29 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
@@ -2337,7 +2337,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440
      res_add(out); res_add(uvb); res_commit();
      [cb beginCommandBufferWithAllocator:al];
      int kind = present_encode_m4(cb, raw, out, crop, uvb, &fx);
-@@ -13856,6 +14124,9 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
+@@ -13856,11 +14124,17 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
      if (!kind) { res_remove(out); res_remove(uvb); res_remove(fx.in); res_remove(fx.out); return 0; }
      MTL4CommitOptions *options = [MTL4CommitOptions new];
      [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
@@ -2347,7 +2347,15 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440
          (void)al; (void)cb; (void)raw; (void)fx.sc;   // keep the Metal 4 commands, source view and scaler alive too
          res_remove(out); res_remove(uvb); res_remove(fx.in); res_remove(fx.out);
          if (f.error) MLOG("[RED] offscreen present: %s", f.error.description.UTF8String);
-@@ -13941,7 +14212,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+         done(f.error ? PRESENT_FAILED : kind);
+     }];
++#if DM_METAL3
++    res_commit(); // include any indirect view first published while encoding this present
++#endif
+     [g_q4 commit:&cb count:1 options:options];
+     return 1;
+ }
+@@ -13941,7 +14215,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
  
      CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
      if (!layer) return 0;
@@ -2360,7 +2368,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440
  #if TARGET_OS_OSX
      if (!layer.displaySyncEnabled) layer.displaySyncEnabled = YES;   // Windowed mode follows the display's vsync to prevent tearing
  #endif
-@@ -13973,7 +14249,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -13973,7 +14252,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
      }];
      id<MTL4CommandBuffer> buffers[] = {cb};
      pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
@@ -2370,7 +2378,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440
      if (target_ts > 0) {
          static double leads[300], e2e[300];   // e2e: game enqueue -> system-scheduled present (including the time waiting in the queue for the display-link callback), the full span of input latency that our side can read
          static uint64_t lead_n;
-@@ -13989,8 +14267,15 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -13989,8 +14270,15 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
                   (unsigned long long)g_link_dropped, a[149], a[0], b[149], b[0], b[299]);
          }
      }
@@ -2386,7 +2394,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440
  #if TARGET_OS_SIMULATOR   // The iOS simulator SDK has no presentation-time callback and no minimum display duration (used only for picture acceptance, display-link ticks are not counted)
      (void)period; [dr present];
  #else
-@@ -14002,6 +14287,11 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -14002,6 +14290,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
      // Each frame is displayed for at least one present period: when the GPU completion time jitters around a 120 Hz refresh boundary, the paired "25 ms + 8.33 ms" stutter no longer appears
      if (target_ts > 0) [dr present];
      else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
@@ -2394,11 +2402,12 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440
 +#if DM_METAL3
 +    };
 +    [((NX3CommandBuffer *)cb).native addScheduledHandler:^(id<MTLCommandBuffer> scheduled) { (void)scheduled; classic_present(); }];
++    res_commit(); // final publication boundary for the native display command buffer
 +    [g_q4 commit:buffers count:1 options:o];
  #endif
      (void)frame;
      return 1;
-@@ -14299,7 +14589,12 @@ static uint64_t snap_take(const tex_t *t) {
+@@ -14299,7 +14593,12 @@ static uint64_t snap_take(const tex_t *t) {
      if (busy || (ev && g_snap_ev.signaledValue < ev)) return 0;
      // The texture this slot held before it was last replaced: every present that read it had been committed when the replacing copy was (the busy check then), and the queue
      // signals g_snap_ev only after all work committed before the signal, so those presents have run and it can leave the residency set
@@ -2412,7 +2421,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440
      id<MTLTexture> src = tex_mtl(t); if (!src) return 0;
      // The copy reads the source before present_now runs, so it needs the same commit as present_now: a window texture presented before any submission has used it was made just
      // now and is outside the committed residency set. DRAGON QUEST XI S presents three times before its first submission; on an A17 Pro the copy faulted silently (its command buffer
-@@ -14307,9 +14602,15 @@ static uint64_t snap_take(const tex_t *t) {
+@@ -14307,9 +14606,15 @@ static uint64_t snap_take(const tex_t *t) {
      res_commit();
      if (!g_snap_ev) {
          g_snap_ev = [g_dev newSharedEvent];
@@ -2431,7 +2440,7 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..b5d11f21d6ff8bbf14fb390b89306440
          for (int i = 0; i < g_snap_n; i++) {
              g_snap_alloc[i] = [g_dev newCommandAllocator]; g_snap_cb[i] = [g_dev newCommandBuffer];
              if (!g_snap_alloc[i] || !g_snap_cb[i]) MDIE("present snapshots: no command allocator / buffer");
-@@ -14323,6 +14624,9 @@ static uint64_t snap_take(const tex_t *t) {
+@@ -14323,6 +14628,9 @@ static uint64_t snap_take(const tex_t *t) {
          // and a texture removed here was sampled outside the residency set by a display command buffer still queued
          g_snap[k].old = dst;
          dst = [g_dev newTextureWithDescriptor:d]; if (!dst) { RED_ONCE(112, "present snapshots: no texture"); return 0; }

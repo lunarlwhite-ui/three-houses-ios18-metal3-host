@@ -5,7 +5,7 @@
     "build_on_mac.py": "3656ee2c5a376cfa1dfb9df5603a8da7f59209f1cfc6a27d17617671faba68d7",
     "build_template.py": "4883ca7d43eee861f1afe1c26277bd32cdff9b42ac6941776e656d66ff8b8c10",
     "section-sizes.json": "4f1cd35785f13e4881dfd9d10033ec3b80d7156aafffeedc32ab862c8047d21a",
-    "metal3.patch": "460e49939ddecc2271de76d7d6a02fc1e7efc6d54b1f45e39b2cb5e17a455d25",
+    "metal3.patch": "d0bf00930539e83fa3e729a48c4a3eed7a285d1371063c72c38f1ee7008e2d9a",
     "LICENSE": "a65554a74de59bf4d2210f3d4381c67d6fc6fa78f237f83c85543773319efa7b",
     ".github/workflows/build-host.yml": "b4a8f3eace8dd8b0da98310041a3bef57591d8bddd485695d99d1321ad33b400"
   }
