@@ -710,10 +710,10 @@ index 0000000000000000000000000000000000000000..5b9a623fb6e2638ba2f80d6b0aefbfa6
 +#define MTL4SpecializedFunctionDescriptor NX3SpecializedFunctionDescriptor
 diff --git a/dm/gfx/nvn/nvn_metal3_pass_profile.inc b/dm/gfx/nvn/nvn_metal3_pass_profile.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..df755c1f2b0305be9888aa2e851a4f51d265eeeb
+index 0000000000000000000000000000000000000000..403a960f32a47352b1ff356d8f2f966ac8a666dc
 --- /dev/null
 +++ b/dm/gfx/nvn/nvn_metal3_pass_profile.inc
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,126 @@
 +// A single frame of classic Metal stage counters. Called on the NVN replay
 +// thread before creating a guest render encoder; no compute or present probes.
 +typedef struct {
@@ -758,13 +758,13 @@ index 0000000000000000000000000000000000000000..df755c1f2b0305be9888aa2e851a4f51
 +    }
 +}
 +
-+static NX3ProfileBatch *nx3_profile_batch(id<MTLCommandBuffer> cb) {
++static NX3ProfileBatch *nx3_profile_batch(id<MTL4CommandBuffer> segment) {
 +    static char key;
-+    NX3ProfileBatch *batch = objc_getAssociatedObject(cb, &key);
++    NX3ProfileBatch *batch = objc_getAssociatedObject(segment, &key);
 +    if (batch) return batch;
 +    batch = [NX3ProfileBatch new];
-+    objc_setAssociatedObject(cb, &key, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-+    id<MTLDevice> dev = cb.device;
++    objc_setAssociatedObject(segment, &key, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    id<MTLDevice> dev = ((NX3Device *)g_dev).native;
 +    if (![dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) return batch;
 +    id<MTLCounterSet> timestamp = nil;
 +    for (id<MTLCounterSet> set in dev.counterSets) {
@@ -785,16 +785,20 @@ index 0000000000000000000000000000000000000000..df755c1f2b0305be9888aa2e851a4f51
 +    MTLTimestamp cpu = 0, gpu = 0;
 +    [dev sampleTimestamps:&cpu gpuTimestamp:&gpu];
 +    batch.cpuStart = cpu; batch.gpuStart = gpu;
-+    // Each *native* CB owns an independent buffer until after its completion
-+    // and readback. No fence waits, shared ring, or encoder serialization.
-+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-+        MTLTimestamp cpuEnd = 0, gpuEnd = 0;
-+        [dev sampleTimestamps:&cpuEnd gpuTimestamp:&gpuEnd];
-+        BOOL ok = done.status == MTLCommandBufferStatusCompleted;
-+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-+            nx3_profile_results(batch, ok, cpuEnd, gpuEnd);
-+        });
-+    }];
++    // A main submission and each cut get a fresh segment (rec_cb_new). Set up
++    // its completion on the real CB in queue order. The producer must attach
++    // the counters below before DmRecCB copies the render descriptor.
++    rec_cb_block(segment, ^(id<MTL4CommandBuffer> encoded) {
++        id<MTLCommandBuffer> native = ((NX3CommandBuffer *)encoded).native;
++        [native addCompletedHandler:^(id<MTLCommandBuffer> done) {
++            MTLTimestamp cpuEnd = 0, gpuEnd = 0;
++            [dev sampleTimestamps:&cpuEnd gpuTimestamp:&gpuEnd];
++            BOOL ok = done.status == MTLCommandBufferStatusCompleted;
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++                nx3_profile_results(batch, ok, cpuEnd, gpuEnd);
++            });
++        }];
++    });
 +    return batch;
 +}
 +
@@ -822,9 +826,8 @@ index 0000000000000000000000000000000000000000..df755c1f2b0305be9888aa2e851a4f51
 +        p.colors++;
 +    }
 +    p.depthFormat = pd.depthAttachment.texture.pixelFormat;
-+    id<MTLCommandBuffer> cb = ((NX3CommandBuffer *)g_cb).native;
 +    MTLRenderPassSampleBufferAttachmentDescriptor *a = pd.sampleBufferAttachments[0];
-+    NX3ProfileBatch *batch = (cb && a && !a.sampleBuffer) ? nx3_profile_batch(cb) : nil;
++    NX3ProfileBatch *batch = (g_cb && a && !a.sampleBuffer) ? nx3_profile_batch(g_cb) : nil;
 +    NSUInteger slot = 4 * (batch.rows.length / sizeof p);
 +    if (!batch.counters || slot + 4 > PG_SLOTS) {
 +        MLOG("[m3pass] frame=%llu pass=%llu rt=%lux%lu colors=%lu fmt=%lu depth=%lu timing=unavailable",
@@ -1454,6 +1457,170 @@ index ddc242dbd206aaa2a105be527e3d450c210c0ef9..8ede917795c4ec86ea01d78a2e80ec6b
  #endif
      (void)frame;
      return 1;
+diff --git a/dm/gfx/nvn/tests/t_m3_deferred_profile.m b/dm/gfx/nvn/tests/t_m3_deferred_profile.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d0d3963b899d77df3e752c1362edb1f53367e5e
+--- /dev/null
++++ b/dm/gfx/nvn/tests/t_m3_deferred_profile.m
+@@ -0,0 +1,158 @@
++// Exercise the iOS recorder and the Metal 3 host in both encode modes.
++// The Metal command buffers and counter readings at the boundary are recording sinks.
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <assert.h>
++#include <errno.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../nvn_metal3_compat.inc"
++
++static dispatch_semaphore_t printed;
++static NSMutableSet<NSString *> *timed;
++static void test_log(const char *fmt, ...) {
++    char line[512];
++    va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
++    if (!strstr(line, "span_ms=")) return;
++    assert(strstr(line, "vertex_ms=0.0010 fragment_ms=0.0020 span_ms=0.0040"));
++    @synchronized(timed) { [timed addObject:[NSString stringWithUTF8String:line]]; }
++    dispatch_semaphore_signal(printed);
++}
++#define MLOG(...) test_log(__VA_ARGS__)
++#define MDIE(...) do { fprintf(stderr, __VA_ARGS__); abort(); } while (0)
++#if defined(__x86_64__)
++#define __builtin_arm_yield() __builtin_ia32_pause()
++#endif
++#define DM_GAME_ENC_THREAD 0
++#define ws_t0() 0
++#define ws_on() 0
++#define ws_put(...) ((void)0)
++static id<MTLDevice> g_dev;
++static id<MTL4CommandQueue> g_q4;
++static pthread_mutex_t g_res_mu = PTHREAD_MUTEX_INITIALIZER;
++#include "../nvn_rec.h"
++
++#define PG_SLOTS 4096
++static id<MTL4CommandBuffer> g_cb;
++static _Atomic uint64_t g_cur_frame;
++static uint64_t g_stat_pass;
++static void pass_dims(MTLRenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w, NSUInteger *h) {
++    (void)pd; (void)nc; *w = 960; *h = 540;
++}
++#include "../nvn_metal3_pass_profile.inc"
++
++// A depthless, colorless descriptor with one counter attachment, copied by
++// the real DmRecCB. Mutate the source after recording to catch aliasing.
++@interface TestPass : NSObject <NSCopying>
++@property(strong) id sampleBuffer;
++@property NSUInteger startOfVertexSampleIndex, endOfVertexSampleIndex;
++@property NSUInteger startOfFragmentSampleIndex, endOfFragmentSampleIndex;
++@end
++@implementation TestPass
++- (id)depthAttachment { return nil; }
++- (NSArray *)sampleBufferAttachments { return @[self]; }
++- (id)copyWithZone:(NSZone *)zone {
++    TestPass *p = [TestPass new]; p.sampleBuffer = self.sampleBuffer;
++    p.startOfVertexSampleIndex = self.startOfVertexSampleIndex; p.endOfVertexSampleIndex = self.endOfVertexSampleIndex;
++    p.startOfFragmentSampleIndex = self.startOfFragmentSampleIndex; p.endOfFragmentSampleIndex = self.endOfFragmentSampleIndex;
++    return p;
++}
++@end
++
++@interface TestCounters : NSObject @end
++@implementation TestCounters
++- (NSData *)resolveCounterRange:(NSRange)range {
++    assert(range.location == 0 && (range.length == 4 || range.length == 8));
++    MTLCounterResultTimestamp t[8];
++    for (NSUInteger i = 0; i < range.length; i += 4) {
++        t[i].timestamp = 2000; t[i+1].timestamp = 3000;
++        t[i+2].timestamp = 4000; t[i+3].timestamp = 6000;
++    }
++    return [NSData dataWithBytes:t length:range.length * sizeof(t[0])];
++}
++@end
++
++@interface TestBuffer : NSObject
++@property(copy) MTLCommandBufferHandler completion;
++@property(strong) NSMutableArray *seen;
++@end
++@implementation TestBuffer
++- (id)init { if ((self = [super init])) _seen = [NSMutableArray new]; return self; }
++- (MTLCommandBufferStatus)status { return MTLCommandBufferStatusCompleted; }
++- (void)addCompletedHandler:(MTLCommandBufferHandler)handler { assert(!self.completion); self.completion = handler; }
++- (id)renderCommandEncoderWithDescriptor:(TestPass *)p {
++    if (p.sampleBuffer) {
++        NSUInteger k = p.startOfVertexSampleIndex;
++        assert(p.endOfVertexSampleIndex == k+1 && p.startOfFragmentSampleIndex == k+2 && p.endOfFragmentSampleIndex == k+3);
++        [self.seen addObject:@[p.sampleBuffer, @(k)]];
++    } else [self.seen addObject:NSNull.null];
++    return nil;
++}
++@end
++
++@interface TestDevice : NSObject <MTLCounterSet>
++@property BOOL supported, finished;
++@property(strong) NSMutableArray<TestBuffer *> *buffers;
++@end
++@implementation TestDevice
++- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)p { return self.supported && p == MTLCounterSamplingPointAtStageBoundary; }
++- (NSArray *)counterSets { return @[self]; }
++- (NSArray<id<MTLCounter>> *)counters { return @[]; }
++- (NSString *)name { return MTLCommonCounterSetTimestamp; }
++- (id)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)d error:(NSError **)err { return [TestCounters new]; }
++- (void)sampleTimestamps:(MTLTimestamp *)cpu gpuTimestamp:(MTLTimestamp *)gpu { *cpu = *gpu = self.finished ? 10000 : 1000; }
++- (id)commandBuffer { TestBuffer *b = [TestBuffer new]; [self.buffers addObject:b]; return b; }
++@end
++
++static void start_segment(void) {
++    if (g_cb) [g_cb endCommandBuffer];
++    g_cb = rec_cb_new();
++    [g_cb beginCommandBufferWithAllocator:nil];
++}
++static void render(unsigned frame, unsigned pass) {
++    atomic_store(&g_cur_frame, frame); g_stat_pass = pass-1;
++    TestPass *src = [TestPass new];
++    MTLRenderPassDescriptor *pd = (id)src;
++    nx3_profile_render_pass(pd, 0);
++    [g_cb renderCommandEncoderWithDescriptor:pd];
++    src.sampleBuffer = nil;
++}
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        assert(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
++        setenv("DM_NVN_ENC_THREAD", argv[1], 1);
++        setenv("DM_NVN_M3_PASS_FRAME", "7", 1);
++        TestDevice *dev = [TestDevice new]; dev.supported = YES; dev.buffers = [NSMutableArray new];
++        NX3Device *wrapper = [NX3Device new]; wrapper.native = (id)dev; wrapper.queue = (id)dev;
++        g_dev = (id)wrapper; timed = [NSMutableSet new]; printed = dispatch_semaphore_create(0);
++        start_segment(); render(6, 10); render(7, 11); render(7, 12);
++        start_segment(); render(7, 13); render(8, 14);
++        rec_drain();
++        assert(dev.buffers.count == 2);
++        TestBuffer *a = dev.buffers[0], *b = dev.buffers[1];
++        assert(a.seen.count == 3 && b.seen.count == 2 && a.completion && b.completion);
++        assert(a.seen[0] == NSNull.null && b.seen[1] == NSNull.null);
++        NSArray *one = a.seen[1], *two = a.seen[2], *three = b.seen[0];
++        assert(one[0] == two[0] && one[0] != three[0]);
++        assert([one[1] integerValue] == 0 && [two[1] integerValue] == 4 && [three[1] integerValue] == 0);
++        dev.finished = YES;
++        b.completion((id)b); a.completion((id)a); // out-of-order host completions
++        for (int i = 0; i < 3; i++) assert(!dispatch_semaphore_wait(printed, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
++        @synchronized(timed) {
++            for (int pass = 11; pass <= 13; pass++) {
++                NSString *prefix = [NSString stringWithFormat:@"[m3pass] frame=7 pass=%d ",pass];
++                assert([[timed objectsPassingTest:^BOOL(NSString *v, BOOL *stop) { return [v hasPrefix:prefix]; }] count] == 1);
++            }
++        }
++        dev.supported = NO;
++        start_segment(); render(7, 15); rec_drain();
++        TestBuffer *last = dev.buffers.lastObject;
++        assert(dev.buffers.count == 3 && !last.completion && last.seen.count == 1 && last.seen[0] == NSNull.null);
++        printf("PASS deferred=%s: recorded descriptors, segment ownership, stage results, unsupported fallback\n", argv[1]);
++        return 0;
++    }
++}
 diff --git a/dm/gfx/nvn/tests/t_m3_read_pipeline_groups.m b/dm/gfx/nvn/tests/t_m3_read_pipeline_groups.m
 new file mode 100644
 index 0000000000000000000000000000000000000000..1f633145cab42b6267856369a9ab9f1106250ab6

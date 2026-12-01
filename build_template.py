@@ -40,7 +40,9 @@ def source_snapshot(source, root, patch, revision="HEAD"):
     with tarfile.open(archive) as tar:
         tar.extractall(repo, filter="data")
     if patch:
-        git_apply = ["git", "-c", "core.filemode=false"] if os.name == "nt" else ["git"]
+        git_apply = ["git", "-c", "core.autocrlf=false"]
+        if os.name == "nt":
+            git_apply.extend(["-c", "core.filemode=false"])
         run([*git_apply, "apply", "--whitespace=nowarn", patch], cwd=repo)
     return repo, commit
 
@@ -202,6 +204,26 @@ def verify_app(app, note):
                 metal_backend="Metal3", verified_zero_sections=len(seen))
 
 
+def native_tests(repo, root, env, note):
+    tests = repo / "dm/gfx/nvn/tests"
+    compiler = ["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-framework", "Foundation",
+                "-framework", "Metal", "-framework", "QuartzCore", "-I", repo]
+    groups = tests / "t_m3_read_pipeline_groups.m"
+    if groups.is_file():
+        probe = root / "test-read-pipeline-groups"
+        run([*compiler, groups, "-o", probe], cwd=repo, env=env)
+        run([probe], cwd=repo, env=env)
+        note["read_pipeline_groups_test"] = "passed"
+
+    profile = tests / "t_m3_deferred_profile.m"
+    if profile.is_file():
+        probe = root / "test-deferred-profile"
+        run([*compiler, profile, "-o", probe], cwd=repo, env=env)
+        run([probe, "0"], cwd=repo, env=env)
+        run([probe, "1"], cwd=repo, env=env)
+        note["pass_profile_test"] = {"direct": "passed", "deferred": "passed"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path, help="local public-source Git checkout")
@@ -227,14 +249,7 @@ def main():
         if args.check:
             print(json.dumps(note, indent=2))
             return
-        groups_test = repo / "dm/gfx/nvn/tests/t_m3_read_pipeline_groups.m"
-        if groups_test.is_file():
-            probe = root / "test-read-pipeline-groups"
-            run(["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-framework", "Foundation",
-                 "-framework", "Metal", "-framework", "QuartzCore", "-I", repo,
-                 groups_test, "-o", probe], cwd=repo, env=env)
-            run([probe], cwd=repo, env=env)
-            note["read_pipeline_groups_test"] = "passed"
+        native_tests(repo, root, env, note)
         app = link(repo, project, env, flags)
         verify_app(app, note)
         output = args.output.resolve()
